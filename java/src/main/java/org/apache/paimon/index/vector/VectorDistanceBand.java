@@ -88,6 +88,20 @@ public final class VectorDistanceBand {
                 upperOperator == null ? -1 : upperOperator.code);
     }
 
+    /**
+     * Creates a band for scores strictly greater than the finite threshold. Core converts the
+     * threshold using the metric's float score arithmetic.
+     */
+    public static VectorDistanceBand fromMinScore(String metric, double minScore) {
+        Objects.requireNonNull(metric, "metric");
+        try {
+            return VectorIndexNative.distanceBandFromMinScore(metric, minScore);
+        } catch (UnsatisfiedLinkError error) {
+            throw new UnsupportedOperationException(
+                    "Minimum-score range search requires an upgraded JNI library", error);
+        }
+    }
+
     public String metric() {
         return metric;
     }

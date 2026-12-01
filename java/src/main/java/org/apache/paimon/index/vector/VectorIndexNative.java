@@ -119,6 +119,8 @@ final class VectorIndexNative {
     static native VectorDistanceBand distanceBandFromEndpoints(
             String metric, Double lower, int lowerOperator, Double upper, int upperOperator);
 
+    static native VectorDistanceBand distanceBandFromMinScore(String metric, double minScore);
+
     static native boolean supportsDiskAnnRangeSearch(long ptr);
 
     static native void rangeSearchBatchConsume(long ptr, float[] queries, int queryCount,

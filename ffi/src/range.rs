@@ -339,6 +339,26 @@ pub unsafe extern "C" fn paimon_vindex_distance_band_from_endpoints(
     })
 }
 
+/// Converts a strict minimum similarity score into a range search band.
+/// Scores and boundary handling are defined by the Rust DistanceBand::from_min_score API.
+/// Returns zero on success or -1 with last_error set; out is unchanged on error.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_vindex_distance_band_from_min_score(
+    metric: u32,
+    min_score: f64,
+    out: *mut PaimonVindexRawDistanceBand,
+) -> c_int {
+    ffi_status(|| {
+        if out.is_null() {
+            return Err("out band pointer is null".to_string());
+        }
+        let band = DistanceBand::from_min_score(min_score, range_metric(metric)?)
+            .map_err(|error| error.to_string())?;
+        unsafe { *out = range_band_to_ffi(band) };
+        Ok(())
+    })
+}
+
 /// Queries core capability without issuing a search; out receives zero or one.
 #[no_mangle]
 pub unsafe extern "C" fn paimon_vindex_reader_supports_range_search(

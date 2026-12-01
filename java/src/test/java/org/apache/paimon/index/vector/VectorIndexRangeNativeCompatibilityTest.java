@@ -26,6 +26,7 @@ public class VectorIndexRangeNativeCompatibilityTest {
             throw new IllegalArgumentException("expected the legacy JNI fixture path");
         }
         VectorIndexNativeLoaderSmokeTest.configureExternalLibrary(args);
+        reject(() -> VectorDistanceBand.fromMinScore("l2", 0.5), "Minimum-score range search");
         VectorDistanceBand band = VectorDistanceBand.fromRaw("l2", null, null);
         float[] query = new float[4];
         byte[] filter = new byte[8];
@@ -59,11 +60,14 @@ public class VectorIndexRangeNativeCompatibilityTest {
     }
 
     private static void reject(Runnable query) {
+        reject(query, "result API 1");
+    }
+
+    private static void reject(Runnable query, String feature) {
         try {
             query.run();
         } catch (UnsupportedOperationException error) {
-            if (error.getMessage().contains("result API 1")
-                    && error.getMessage().contains("upgrade")) {
+            if (error.getMessage().contains(feature) && error.getMessage().contains("upgrade")) {
                 return;
             }
             throw new AssertionError("missing native-upgrade diagnostic", error);

@@ -253,6 +253,13 @@ public:
         return DistanceBand({metric, raw_lower_kind, raw_lower, raw_upper_kind, raw_upper});
     }
 
+    /// Converts the strict predicate score > min_score into a distance band.
+    static DistanceBand from_min_score(uint32_t metric, double min_score) {
+        PaimonVindexRawDistanceBand raw{};
+        check(paimon_vindex_distance_band_from_min_score(metric, min_score, &raw));
+        return DistanceBand(raw);
+    }
+
     uint32_t metric() const { return raw_.metric; }
     uint32_t raw_lower_kind() const { return raw_.raw_lower_kind; }
     float raw_lower() const { return raw_.raw_lower; }

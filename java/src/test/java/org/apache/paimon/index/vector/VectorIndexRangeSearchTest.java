@@ -444,6 +444,7 @@ public class VectorIndexRangeSearchTest {
         }
         testExactDistancesAndEndpoints();
         testEndpointSearchReturnsRawDistances();
+        testMinScoreSearch();
         testNativeValidation();
         testBatchMetadataTransfer();
         testCallbacks();
@@ -746,6 +747,31 @@ public class VectorIndexRangeSearchTest {
                 VectorDistanceBand.fromEndpoints("cosine", null, null, 1.0, LT),
                 new long[] {LABEL_BASE, LABEL_BASE + 2},
                 new float[] {0.0f, (float) (1.0 - 1.0 / Math.sqrt(2.0))});
+    }
+
+    private static void testMinScoreSearch() {
+        assertEndpointSearchReturnsRawDistances(
+                "l2",
+                new float[] {3, 0, 4, 0, 5, 0},
+                new float[] {0, 0},
+                VectorDistanceBand.fromMinScore("l2", 1.0f / 17.0f),
+                new long[] {LABEL_BASE},
+                new float[] {9.0f});
+        assertEndpointSearchReturnsRawDistances(
+                "cosine",
+                new float[] {1, 0, 0, 1, -1, 0},
+                new float[] {1, 0},
+                VectorDistanceBand.fromMinScore("cosine", 0.0),
+                new long[] {LABEL_BASE},
+                new float[] {0.0f});
+        assertEndpointSearchReturnsRawDistances(
+                "inner_product",
+                new float[] {3, 0, 2.5f, 0, 2, 0},
+                new float[] {2, 0},
+                VectorDistanceBand.fromMinScore("inner_product", 5.0),
+                new long[] {LABEL_BASE},
+                new float[] {-6.0f});
+        expect(RuntimeException.class, () -> VectorDistanceBand.fromMinScore("l2", Double.NaN));
     }
 
     private static void assertEndpointSearchReturnsRawDistances(

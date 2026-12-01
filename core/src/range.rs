@@ -55,9 +55,9 @@ pub enum Bound {
 /// A validated internal interval `[lower, upper)` together with the metric it
 /// belongs to.
 ///
-/// Use [`Self::from_endpoints`] for public-distance predicates, or explicitly
-/// opt into internal cuts with [`Self::from_raw`]. Ambiguous raw construction
-/// is intentionally unavailable:
+/// Use [`Self::from_endpoints`] for public-distance predicates,
+/// [`Self::from_min_score`] for a score threshold, or [`Self::from_raw`] for
+/// explicit internal cuts. Ambiguous raw construction is unavailable:
 ///
 /// ```compile_fail
 /// use paimon_vindex_core::distance::MetricType;
@@ -275,28 +275,32 @@ fn ordered_value(key: u32) -> f32 {
     })
 }
 
-fn first_linear_cut(endpoint: DistanceEndpoint) -> Option<f32> {
-    let admits = |key| {
-        let value = f64::from(ordered_value(key));
-        match endpoint.op {
-            CutOperator::Ge | CutOperator::Lt => value >= endpoint.value,
-            CutOperator::Gt | CutOperator::Le => value > endpoint.value,
-        }
-    };
-    let mut low = 0x0080_0000;
-    let mut high = 0xff7f_ffff;
-    if !admits(high) {
+/// Finds the first finite f32 for which a monotone predicate is true.
+fn first_finite_cut(predicate: impl Fn(f32) -> bool) -> Option<f32> {
+    let mut low = !(-f32::MAX).to_bits();
+    let mut high = f32::MAX.to_bits() | 0x8000_0000;
+    if !predicate(ordered_value(high)) {
         return None;
     }
     while low < high {
         let middle = low + (high - low) / 2;
-        if admits(middle) {
+        if predicate(ordered_value(middle)) {
             high = middle;
         } else {
             low = middle + 1;
         }
     }
     Some(ordered_value(low))
+}
+
+fn first_linear_cut(endpoint: DistanceEndpoint) -> Option<f32> {
+    first_finite_cut(|distance| {
+        let value = f64::from(distance);
+        match endpoint.op {
+            CutOperator::Ge | CutOperator::Lt => value >= endpoint.value,
+            CutOperator::Gt | CutOperator::Le => value > endpoint.value,
+        }
+    })
 }
 
 /// The first bit pattern satisfying `l2_public_value(bits) >= endpoint`.
@@ -348,6 +352,38 @@ fn unsupported_endpoint(value: f64) -> io::Error {
 }
 
 impl DistanceBand {
+    /// Selects rows whose similarity score is strictly greater than `min_score`.
+    ///
+    /// Scores use f32 arithmetic and are widened to f64 for the comparison:
+    /// `1 / (1 + max(distance, 0))` for squared L2, `1 - distance` for cosine,
+    /// and `-distance` for inner product. A negative squared-L2 estimate scores
+    /// like zero distance. Search still returns the original raw distances.
+    pub fn from_min_score(min_score: f64, metric: MetricType) -> io::Result<Self> {
+        if !min_score.is_finite() {
+            return Err(invalid("min_score must be finite"));
+        }
+        // Find the first raw value whose rounded score fails the strict comparison.
+        // Inverting the formula directly would miss the f32 rounding at the cut.
+        let upper = first_finite_cut(|distance| {
+            let score = match metric {
+                MetricType::L2 => 1.0 / (1.0 + distance.max(0.0)),
+                MetricType::Cosine => 1.0 - distance,
+                MetricType::InnerProduct => -distance,
+            };
+            f64::from(score) <= min_score
+        });
+        match upper {
+            Some(cut) if cut == -f32::MAX => {
+                Self::from_raw(Bound::Finite(0.0), Bound::Finite(0.0), metric)
+            }
+            upper => Self::from_raw(
+                Bound::Unbounded,
+                upper.map_or(Bound::Unbounded, Bound::Finite),
+                metric,
+            ),
+        }
+    }
+
     /// Derives a band from a predicate's two endpoints. `None` on either side
     /// means that side is unbounded.
     ///

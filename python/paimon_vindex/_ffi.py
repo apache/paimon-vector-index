@@ -527,6 +527,13 @@ def _configure_range_api():
 
 RANGE_SEARCH_AVAILABLE = _configure_range_api()
 
+distance_band_from_min_score = getattr(lib, "paimon_vindex_distance_band_from_min_score", None)
+if distance_band_from_min_score is not None:
+    distance_band_from_min_score.argtypes = [
+        c_uint32, c_double, POINTER(PaimonVindexRawDistanceBand),
+    ]
+    distance_band_from_min_score.restype = c_int
+
 RangeConsumer = ctypes.CFUNCTYPE(c_int, c_void_p, c_size_t,
                                 POINTER(c_int64), POINTER(c_float), c_size_t)
 if RANGE_SEARCH_AVAILABLE:
