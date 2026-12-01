@@ -17,11 +17,15 @@
 
 package org.apache.paimon.index.vector;
 
-/** Runs in a fresh JVM with the standalone legacy/unsupported JNI fixture. */
+/** Runs in a fresh JVM with a legacy, unsupported, or missing JNI library. */
 public class VectorIndexRangeNativeCompatibilityTest {
     private static native int legacyRangeCalls();
 
     public static void main(String[] args) {
+        if (args.length == 2 && "--missing-library".equals(args[0])) {
+            assertMissingLibraryDiagnostic(args[1]);
+            return;
+        }
         if (args.length != 1) {
             throw new IllegalArgumentException("expected the legacy JNI fixture path");
         }
@@ -57,6 +61,19 @@ public class VectorIndexRangeNativeCompatibilityTest {
             }
         }
         System.out.println("Incompatible JNI range libraries rejected before native dispatch");
+    }
+
+    private static void assertMissingLibraryDiagnostic(String path) {
+        System.setProperty(NativeLibraryLoader.NATIVE_PATH_PROPERTY, path);
+        try {
+            VectorDistanceBand.fromMinScore("l2", 0.5);
+        } catch (UnsatisfiedLinkError error) {
+            if (error.getMessage().contains(path)) {
+                return;
+            }
+            throw new AssertionError("missing JNI load diagnostic for " + path, error);
+        }
+        throw new AssertionError("expected a JNI load failure for " + path);
     }
 
     private static void reject(Runnable query) {

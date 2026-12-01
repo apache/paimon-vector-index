@@ -119,7 +119,16 @@ final class VectorIndexNative {
     static native VectorDistanceBand distanceBandFromEndpoints(
             String metric, Double lower, int lowerOperator, Double upper, int upperOperator);
 
-    static native VectorDistanceBand distanceBandFromMinScore(String metric, double minScore);
+    static VectorDistanceBand minScoreBand(String metric, double minScore) {
+        try {
+            return distanceBandFromMinScore(metric, minScore);
+        } catch (UnsatisfiedLinkError error) {
+            throw new UnsupportedOperationException(
+                    "Minimum-score range search requires an upgraded JNI library", error);
+        }
+    }
+
+    private static native VectorDistanceBand distanceBandFromMinScore(String metric, double minScore);
 
     static native boolean supportsDiskAnnRangeSearch(long ptr);
 

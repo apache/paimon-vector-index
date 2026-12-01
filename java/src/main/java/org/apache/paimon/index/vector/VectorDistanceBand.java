@@ -94,12 +94,7 @@ public final class VectorDistanceBand {
      */
     public static VectorDistanceBand fromMinScore(String metric, double minScore) {
         Objects.requireNonNull(metric, "metric");
-        try {
-            return VectorIndexNative.distanceBandFromMinScore(metric, minScore);
-        } catch (UnsatisfiedLinkError error) {
-            throw new UnsupportedOperationException(
-                    "Minimum-score range search requires an upgraded JNI library", error);
-        }
+        return VectorIndexNative.minScoreBand(metric, minScore);
     }
 
     public String metric() {
