@@ -17,6 +17,8 @@
 
 //! Shared support for the public ANN benchmark and its focused tests.
 
+use paimon_vindex_core::distance::MetricType;
+use paimon_vindex_core::index::{IndexType, VectorIndexReader};
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -177,4 +179,69 @@ pub(crate) fn inspect_i32_records(path: &Path) -> io::Result<(usize, usize)> {
     let rows = usize::try_from(file_bytes / record_bytes)
         .map_err(|_| io::Error::other("record count exceeds usize"))?;
     Ok((rows, width as usize))
+}
+
+const ALL_INDEX_NAMES: [&str; 6] = [
+    "IVF_FLAT",
+    "IVF_FLAT_COSINE",
+    "IVF_SQ",
+    "IVF_PQ",
+    "IVF_RQ",
+    "DISKANN",
+];
+
+pub(crate) fn benchmark_metric(index: &str) -> MetricType {
+    if index == "IVF_FLAT_COSINE" {
+        MetricType::Cosine
+    } else {
+        MetricType::L2
+    }
+}
+
+pub(crate) fn parse_index_names(
+    value: Option<&str>,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let value = value.unwrap_or("all");
+    if value.trim().eq_ignore_ascii_case("all") {
+        return Ok(ALL_INDEX_NAMES
+            .iter()
+            .filter(|&&name| name != "IVF_FLAT_COSINE")
+            .map(|name| (*name).to_string())
+            .collect());
+    }
+    let mut selected = Vec::new();
+    for value in value.split(',') {
+        let normalized = value.trim().to_ascii_uppercase().replace('-', "_");
+        if !ALL_INDEX_NAMES.contains(&normalized.as_str()) {
+            return Err(format!(
+                "unknown ANN_INDEXES value '{value}'; expected all or a comma-separated subset of {}",
+                ALL_INDEX_NAMES.join(",")
+            )
+            .into());
+        }
+        if !selected.contains(&normalized) {
+            selected.push(normalized);
+        }
+    }
+    if selected.is_empty() {
+        return Err("ANN_INDEXES must select at least one index".into());
+    }
+    Ok(selected)
+}
+
+pub(crate) fn validate_reused_index(
+    path: &Path,
+    name: &str,
+    kind: IndexType,
+    dimension: usize,
+) -> io::Result<()> {
+    let metadata = VectorIndexReader::open(File::open(path)?)?.metadata();
+    let metric = benchmark_metric(name);
+    if metadata.index_type != kind || metadata.dimension != dimension || metadata.metric != metric {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!(
+            "ANN_REUSE_INDEX_PATH {} contains {:?} d={} metric={:?}; {name} requires {kind:?} d={dimension} metric={metric:?}",
+            path.display(), metadata.index_type, metadata.dimension, metadata.metric,
+        )));
+    }
+    Ok(())
 }
