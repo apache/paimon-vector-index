@@ -351,6 +351,43 @@ def endpoint_index(request, vindex):
     return metric, output.getvalue(), query, labels, endpoints, expected
 
 
+def test_min_score_search_uses_strict_thresholds(vindex, endpoint_index):
+    metric, payload, query, labels, _, expected_distances = endpoint_index
+    if metric == "l2":
+        threshold = float(np.float32(1.0) / np.float32(17.0))
+        expected_distances = expected_distances[:1]
+    elif metric == "inner_product":
+        threshold = 5.0
+        expected_distances = expected_distances[:1]
+    else:
+        threshold = 0.0
+    band = vindex.DistanceBand.from_min_score(metric, threshold)
+    with vindex.VectorIndexReader(BytesInput(payload)) as reader:
+        result = reader.range_search(query, vindex.RangeSearchParams.ivf(band, 1))
+    assert dict(zip(result.labels, result.raw_distances)) == pytest.approx(
+        dict(zip(labels[: len(expected_distances)], expected_distances))
+    )
+
+
+def test_min_score_rejects_nonfinite_thresholds(vindex):
+    for threshold in (float("nan"), float("inf"), -float("inf")):
+        with pytest.raises(RuntimeError, match="finite"):
+            vindex.DistanceBand.from_min_score("l2", threshold)
+
+
+def test_missing_min_score_symbol_preserves_distance_range_search(vindex, flat_index, monkeypatch):
+    monkeypatch.setattr(vindex._ffi, "distance_band_from_min_score", None)
+    band = vindex.DistanceBand.from_endpoints(
+        "l2", upper=vindex.DistanceEndpoint(0.0, vindex.DistanceEndpointOp.LE)
+    )
+    payload, data, labels = flat_index
+    with vindex.VectorIndexReader(BytesInput(payload)) as reader:
+        result = reader.range_search(data[0], vindex.RangeSearchParams.ivf(band, 4))
+    np.testing.assert_array_equal(result.labels, labels[:1])
+    with pytest.raises(RuntimeError, match="minimum-score.*upgrade"):
+        vindex.DistanceBand.from_min_score("l2", 0.5)
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("filter_kind", ["none", "subset", "empty"])
 def test_endpoint_search_returns_raw_distances(vindex, endpoint_index, batch, filter_kind):

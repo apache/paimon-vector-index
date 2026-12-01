@@ -753,6 +753,17 @@ static void test_range_endpoint_raw_results(void) {
             metric_index == 0 ? &radius : NULL, &params.band) == 0);
         PaimonVindexRangeSearchResult *result = NULL;
         ASSERT_TRUE(paimon_vindex_reader_range_search(reader, query, RANGE_DIMENSION, &params, &result) == 0);
+        /* The second row scores exactly at the threshold and must be excluded. */
+        double min_score = metric_index == 0 ? (double)(1.0f / 17.0f) : 5.0;
+        ASSERT_TRUE(paimon_vindex_distance_band_from_min_score(
+            metric_codes[metric_index], min_score, &params.band) == 0);
+        PaimonVindexRangeSearchResult *score_result = NULL;
+        ASSERT_TRUE(paimon_vindex_reader_range_search(
+            reader, query, RANGE_DIMENSION, &params, &score_result) == 0);
+        PaimonVindexRangeSearchResultView score_view = range_view(score_result);
+        ASSERT_TRUE(score_view.hit_count == 1 && score_view.labels[0] == labels[0]);
+        ASSERT_TRUE(score_view.raw_distances[0] == expected_raw_distances[metric_index][0]);
+        paimon_vindex_range_search_result_destroy(score_result);
         paimon_vindex_reader_free(reader);
         free(buffer.data);
         PaimonVindexRangeSearchResultView view = range_view(result);
@@ -823,6 +834,11 @@ static void test_range_endpoints(void) {
     ASSERT_TRUE(paimon_vindex_distance_band_from_endpoints(PAIMON_VINDEX_METRIC_L2, &endpoint, NULL, &band) != 0);
     ASSERT_TRUE(paimon_vindex_distance_band_from_endpoints(UINT32_MAX, NULL, NULL, &band) != 0);
     ASSERT_TRUE(paimon_vindex_distance_band_from_endpoints(PAIMON_VINDEX_METRIC_L2, NULL, NULL, NULL) != 0);
+    band.metric = UINT32_MAX;
+    ASSERT_TRUE(paimon_vindex_distance_band_from_min_score(PAIMON_VINDEX_METRIC_L2, NAN, &band) != 0);
+    ASSERT_TRUE(band.metric == UINT32_MAX);
+    ASSERT_TRUE(paimon_vindex_distance_band_from_min_score(UINT32_MAX, 0.5, &band) != 0);
+    ASSERT_TRUE(paimon_vindex_distance_band_from_min_score(PAIMON_VINDEX_METRIC_L2, 0.5, NULL) != 0);
     paimon_vindex_range_search_result_destroy(NULL);
     printf("PASS range_endpoints\n");
 }

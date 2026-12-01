@@ -561,6 +561,13 @@ static void test_range_endpoint_raw_results() {
             auto raw_result = reader.range_search(query, RangeSearchParams::ivf(raw_band, 1));
             ASSERT_TRUE(result.labels == raw_result.labels);
             ASSERT_TRUE(result.raw_distances == raw_result.raw_distances);
+
+            const double min_score = metric_index == 0 ? static_cast<double>(1.0f / 17.0f) : 5.0;
+            const auto score_band = DistanceBand::from_min_score(metric_codes[metric_index], min_score);
+            const auto score_result = reader.range_search(query, RangeSearchParams::ivf(score_band, 1));
+            ASSERT_EQ(score_result.labels.size(), 1);
+            ASSERT_EQ(score_result.labels[0], labels[0]);
+            ASSERT_EQ(score_result.raw_distances[0], expected_raw_distances[metric_index][0]);
         }
         const auto view = range_view(result);
         range_assert_shape(&view);

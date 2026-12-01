@@ -411,6 +411,122 @@ fn band(metric: MetricType) -> DistanceBand {
     DistanceBand::from_raw(Bound::Unbounded, Bound::Unbounded, metric).unwrap()
 }
 
+fn oracle_score(metric: MetricType, raw_distance: f32) -> f64 {
+    let score = match metric {
+        MetricType::L2 => 1.0 / (1.0 + raw_distance.max(0.0)),
+        MetricType::Cosine => 1.0 - raw_distance,
+        MetricType::InnerProduct => -raw_distance,
+    };
+    f64::from(score)
+}
+
+#[test]
+fn min_score_preserves_strict_float_score_boundaries() {
+    let distances = [
+        -f32::MAX,
+        -1.0,
+        -f32::EPSILON,
+        -0.0,
+        0.0,
+        f32::EPSILON,
+        0.2_f32.next_down(),
+        0.2,
+        0.2_f32.next_up(),
+        0.25,
+        1.0,
+        16.0,
+        f32::MAX,
+    ];
+    for metric in METRICS {
+        for distance in distances {
+            let score = oracle_score(metric, distance);
+            for threshold in [score.next_down(), score, score.next_up()] {
+                let band = DistanceBand::from_min_score(threshold, metric).unwrap();
+                for candidate in distances {
+                    assert_eq!(
+                        band.admit_raw(candidate),
+                        oracle_score(metric, candidate) > threshold,
+                        "{metric:?}, distance {candidate}, threshold {threshold:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn min_score_rejects_non_finite_thresholds() {
+    for metric in METRICS {
+        for threshold in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let error = DistanceBand::from_min_score(threshold, metric).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}
+
+#[test]
+fn min_score_search_matches_filtering_the_full_range_result() {
+    for (family, metric) in [
+        (Family::Flat, MetricType::Cosine),
+        (Family::Pq(8, false, true), MetricType::InnerProduct),
+        (Family::Rq(4), MetricType::L2),
+    ] {
+        let source = fixture(family, metric);
+        let query = &source.centroids()[..DIMENSION];
+        let mut reader = VectorIndexReader::open(Cursor::new(source.bytes())).unwrap();
+        let full = reader
+            .range_search(query, VectorRangeSearchParams::ivf(band(metric), LISTS))
+            .unwrap();
+        let full = full.query(0);
+        let rows = full
+            .labels
+            .iter()
+            .copied()
+            .zip(full.raw_distances.iter().copied());
+        let mut scores: Vec<_> = rows
+            .clone()
+            .map(|(_, raw)| oracle_score(metric, raw))
+            .collect();
+        scores.sort_unstable_by(f64::total_cmp);
+        let threshold = scores[scores.len() / 2];
+        let expected = pairs(rows.filter(|&(_, raw)| oracle_score(metric, raw) > threshold));
+        assert!(!expected.is_empty() && expected.len() < scores.len());
+
+        let band = DistanceBand::from_min_score(threshold, metric).unwrap();
+        let actual = reader
+            .range_search(query, VectorRangeSearchParams::ivf(band, LISTS))
+            .unwrap();
+        assert_eq!(result_pairs(&actual, 0), expected, "{family:?}, {metric:?}");
+    }
+}
+
+#[test]
+fn min_score_clamps_negative_rq_estimates_only_for_comparison() {
+    let metric = MetricType::L2;
+    let Source::Rq(mut index) = fixture(Family::Rq(4), metric) else {
+        unreachable!()
+    };
+    let label = index.ids[0][0];
+    index.factors[0][0].full.f_add = -0.5;
+    index.factors[0][0].full.f_rescale = 0.0;
+    let source = Source::Rq(index);
+    let query = &source.centroids()[..DIMENSION];
+    let mut reader = VectorIndexReader::open(Cursor::new(source.bytes())).unwrap();
+
+    let almost_one = DistanceBand::from_min_score(1.0_f64.next_down(), metric).unwrap();
+    let result = reader
+        .range_search(query, VectorRangeSearchParams::ivf(almost_one, LISTS))
+        .unwrap();
+    let hit = result.labels().iter().position(|&id| id == label).unwrap();
+    assert_eq!(result.raw_distances()[hit], -0.5);
+
+    let one = DistanceBand::from_min_score(1.0, metric).unwrap();
+    let result = reader
+        .range_search(query, VectorRangeSearchParams::ivf(one, LISTS))
+        .unwrap();
+    assert!(result.labels().is_empty());
+}
+
 fn filter_bytes(ids: impl IntoIterator<Item = i64>) -> Vec<u8> {
     let filter = ids
         .into_iter()

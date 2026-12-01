@@ -154,6 +154,10 @@ F16 semantics, input validation and graph-discovery limitations.
 
 ## Distance contracts
 
+- Use `DistanceBand.from_min_score("cosine", 0.8)` for the strict predicate
+  `score > 0.8`. It works with the same IVF and DiskANN range parameters.
+  Scores and the boundary conversion are defined in the
+  [range search guide](../docs/range-search.html#min-score).
 - Use `DistanceBand.from_endpoints` by default. It accepts optional
   `DistanceEndpoint(value, op)`
   objects: lower uses `GE`/`GT`, upper uses `LE`/`LT`. Endpoint values are public
@@ -164,7 +168,7 @@ F16 semantics, input validation and graph-discovery limitations.
   `DistanceBand.from_raw(metric, raw_lower=None, raw_upper=None)` for an explicitly
   **raw-distance** interval `[raw_lower, raw_upper)`. Metric names are `l2`,
   `inner_product`, and `cosine`. Raw distances are squared L2, negative inner
-  product, and cosine distance, respectively. Both factories produce immutable
+  product, and cosine distance, respectively. The factories produce immutable
   bands with fields `metric`, `raw_lower`, and `raw_upper`.
 - `None` means structurally unbounded, not a finite sentinel. Equal finite raw
   cuts describe a valid empty band. Core validates finite, ordered,

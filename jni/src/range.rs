@@ -18,7 +18,7 @@
 use jni::objects::{
     AutoLocal, JByteArray, JClass, JFloatArray, JLongArray, JObject, JString, JValue,
 };
-use jni::sys::{jboolean, jint, jlong, jobject};
+use jni::sys::{jboolean, jdouble, jint, jlong, jobject};
 use jni::JNIEnv;
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::range::{
@@ -462,24 +462,43 @@ pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_dis
         let upper = read_endpoint(env, upper, upper_operator)?;
         let band = DistanceBand::from_endpoints(lower, upper, metric)
             .map_err(|error| error.to_string())?;
-        let raw_lower = boxed_bound(env, band.raw_lower())?;
-        let raw_upper = boxed_bound(env, band.raw_upper())?;
-        let metric = env
-            .new_string(metric.as_str())
-            .map_err(|error| error.to_string())?;
-        let metric = env.auto_local(metric);
-        env.new_object(
-            "org/apache/paimon/index/vector/VectorDistanceBand",
-            "(Ljava/lang/String;Ljava/lang/Float;Ljava/lang/Float;)V",
-            &[
-                JValue::Object(&metric),
-                JValue::Object(&raw_lower),
-                JValue::Object(&raw_upper),
-            ],
-        )
-        .map(|object| object.into_raw())
-        .map_err(|error| error.to_string())
+        build_distance_band(env, band)
     })
+}
+
+#[no_mangle]
+pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_distanceBandFromMinScore(
+    env: JNIEnv,
+    _class: JClass,
+    metric: JObject,
+    min_score: jdouble,
+) -> jobject {
+    range_call(env, |env| {
+        let metric = read_metric(env, metric)?;
+        let band =
+            DistanceBand::from_min_score(min_score, metric).map_err(|error| error.to_string())?;
+        build_distance_band(env, band)
+    })
+}
+
+fn build_distance_band(env: &mut JNIEnv, band: DistanceBand) -> Result<jobject, String> {
+    let raw_lower = boxed_bound(env, band.raw_lower())?;
+    let raw_upper = boxed_bound(env, band.raw_upper())?;
+    let metric = env
+        .new_string(band.metric().as_str())
+        .map_err(|error| error.to_string())?;
+    let metric = env.auto_local(metric);
+    env.new_object(
+        "org/apache/paimon/index/vector/VectorDistanceBand",
+        "(Ljava/lang/String;Ljava/lang/Float;Ljava/lang/Float;)V",
+        &[
+            JValue::Object(&metric),
+            JValue::Object(&raw_lower),
+            JValue::Object(&raw_upper),
+        ],
+    )
+    .map(|object| object.into_raw())
+    .map_err(|error| error.to_string())
 }
 
 #[no_mangle]

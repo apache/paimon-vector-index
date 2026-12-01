@@ -52,6 +52,11 @@
 
         <section class="article-section" id="usage">
           <h2>Usage</h2>
+          <h3 id="min-score">Minimum score</h3>
+          <p>A minimum score selects rows whose score is strictly greater than the supplied finite threshold. Cosine uses <code>1 - raw_distance</code>, inner product uses <code>-raw_distance</code>, and squared L2 uses <code>1 / (1 + max(raw_distance, 0))</code>. A negative squared-L2 estimate scores like zero distance. Core computes scores in f32 and compares them to the f64 literal, preserving strict comparisons at rounded boundaries. Range results expose the original raw distances.</p>
+          <p>Construct the band with <code>DistanceBand::from_min_score</code> in Rust and C++, <code>paimon_vindex_distance_band_from_min_score</code> in C, <code>VectorDistanceBand.fromMinScore</code> in Java, or <code>DistanceBand.from_min_score</code> in Python. Pass the band to the existing IVF or DiskANN parameters. Probe coverage and index estimation determine which rows can match.</p>
+          <div class="code-block"><span class="code-label">Rust · cosine score &gt; 0.8</span><pre><code>let band = DistanceBand::from_min_score(0.8, MetricType::Cosine)?;
+let result = reader.range_search(&amp;query, RangeSearchParams::ivf(band, 16))?;</code></pre></div>
           <div class="code-block"><span class="code-label">Rust · a two-sided band</span><pre><code>use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::range::{CutOperator, DistanceBand, DistanceEndpoint, RangeSearchParams};
 

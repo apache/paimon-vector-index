@@ -164,7 +164,7 @@ def _metric_code(metric):
 
 @dataclass(frozen=True, init=False)
 class DistanceBand:
-    """Use from_endpoints for public predicates, from_raw for raw cuts.
+    """Build a range from distance endpoints, a minimum score, or raw cuts.
 
     Raw cuts use squared L2, negative inner product, or cosine distance in a
     half-open [raw_lower, raw_upper) band. None denotes an unbounded side.
@@ -232,6 +232,24 @@ class DistanceBand:
         )
         if rc != 0:
             _check_error("distance endpoint conversion failed")
+        return cls.from_raw(
+            metric,
+            band.raw_lower if band.raw_lower_kind else None,
+            band.raw_upper if band.raw_upper_kind else None,
+        )
+
+    @classmethod
+    def from_min_score(cls, metric: str, min_score: float):
+        """Select scores strictly greater than a finite threshold."""
+        _require_range_search()
+        convert = _ffi.distance_band_from_min_score
+        if convert is None:
+            raise RuntimeError(
+                "minimum-score range search requires an upgraded native library"
+            )
+        band = _ffi.PaimonVindexRawDistanceBand()
+        if convert(_metric_code(metric), min_score, ctypes.byref(band)) != 0:
+            _check_error("minimum score conversion failed")
         return cls.from_raw(
             metric,
             band.raw_lower if band.raw_lower_kind else None,
