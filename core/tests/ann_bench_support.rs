@@ -178,3 +178,46 @@ fn fixed_round_latency_adds_the_idealized_dependency_cost() {
         Duration::MAX
     );
 }
+
+#[test]
+fn cosine_benchmark_requires_explicit_selection() {
+    use ann_bench_support::parse_index_names;
+    for selection in [None, Some("all")] {
+        let names = parse_index_names(selection).unwrap();
+        assert_eq!(names.len(), 5);
+        assert!(!names.iter().any(|name| name == "IVF_FLAT_COSINE"));
+    }
+    assert_eq!(
+        parse_index_names(Some("ivf-flat-cosine")).unwrap(),
+        ["IVF_FLAT_COSINE"]
+    );
+}
+
+#[test]
+fn reused_flat_index_must_match_the_benchmark_metric() {
+    use ann_bench_support::validate_reused_index;
+    use paimon_vindex_core::{
+        distance::MetricType, index::IndexType, io::PosWriter, ivfflat::IVFFlatIndex,
+        ivfflat_io::write_ivfflat_index,
+    };
+
+    let directory = TestDirectory::new();
+    let path = directory.0.join("flat.idx");
+    for (metric, valid, wrong) in [
+        (MetricType::L2, "IVF_FLAT", "IVF_FLAT_COSINE"),
+        (MetricType::Cosine, "IVF_FLAT_COSINE", "IVF_FLAT"),
+    ] {
+        let mut index = IVFFlatIndex::new(2, 1, metric);
+        index.set_quantizer_centroids(vec![1.0, 0.0]);
+        index.ids[0] = vec![0];
+        index.vectors[0] = vec![1.0, 0.0];
+        write_ivfflat_index(&index, &mut PosWriter::new(File::create(&path).unwrap())).unwrap();
+        validate_reused_index(&path, valid, IndexType::IvfFlat, 2).unwrap();
+        assert_eq!(
+            validate_reused_index(&path, wrong, IndexType::IvfFlat, 2)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+}

@@ -17,7 +17,8 @@
 
 use crate::collect::{Collector, RangeCollector};
 use crate::distance::{
-    fvec_l2sqr_four, fvec_l2sqr_unless_exceeds, fvec_normalize, MetricType, QueryDistance,
+    fvec_l2sqr_four, fvec_l2sqr_unless_exceeds, fvec_norm_l2sqr, fvec_normalize, MetricType,
+    QueryDistance,
 };
 use crate::index::{validate_queries, VectorIndexReaderOptions};
 use crate::index_io_util::{
@@ -38,7 +39,7 @@ use roaring::RoaringTreemap;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
-use std::mem::{align_of, size_of};
+use std::mem::{align_of, size_of, size_of_val};
 use std::sync::{Arc, Mutex};
 
 pub const IVFFLAT_MAGIC: u32 = 0x4956464C; // "IVFL"
@@ -666,6 +667,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                     id_bytes_len: self.list_id_bytes_lens[list_id],
                     d: self.d,
                     list: Arc::clone(&list),
+                    cosine_norms: None,
                 });
                 results[position] = Some(list);
             }
@@ -832,6 +834,20 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let count = self.batch_read_end(&probe_indices[batch_start..])?.max(1);
             let batch_end = (batch_start + count).min(probe_indices.len());
             let (lists, _) = self.read_scan_lists(&probe_indices[batch_start..batch_end])?;
+            let cosine_cache = self
+                .list_cache
+                .as_mut()
+                .filter(|_| self.metric == MetricType::Cosine)
+                .map(|cache| {
+                    cache.prepare_cosine_norms(&lists, self.d);
+                    &*cache
+                });
+            let norms = |list: &FlatListData| {
+                cosine_cache?.entries[list.list_id]
+                    .as_ref()?
+                    .cosine_norms
+                    .as_deref()
+            };
             let scan_components = lists
                 .iter()
                 .map(|list| list.ids.len())
@@ -842,7 +858,15 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                     .par_iter()
                     .map(|list| {
                         let mut local_heap = ReaderTopKHeap::new(k);
-                        scan_flat_list(&q, list, self.d, self.metric, filter, &mut local_heap)?;
+                        scan_flat_list(
+                            &q,
+                            list,
+                            self.d,
+                            self.metric,
+                            filter,
+                            &mut local_heap,
+                            norms(list),
+                        )?;
                         Ok(local_heap.into_sorted())
                     })
                     .collect::<io::Result<Vec<_>>>()?;
@@ -851,7 +875,15 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 }
             } else {
                 for list in &lists {
-                    scan_flat_list(&q, list, self.d, self.metric, filter, &mut heap)?;
+                    scan_flat_list(
+                        &q,
+                        list,
+                        self.d,
+                        self.metric,
+                        filter,
+                        &mut heap,
+                        norms(list),
+                    )?;
                 }
             }
             batch_start = batch_end;
@@ -1103,7 +1135,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let scan_one = |list: &FlatListData, qi: usize| -> io::Result<()> {
                 let q = &queries[qi * d..(qi + 1) * d];
                 let mut collector = RangeCollector::with_output(band, qi, output.clone());
-                scan_flat_list(q, list, d, metric, filter, &mut collector)?;
+                scan_flat_list(q, list, d, metric, filter, &mut collector, None)?;
                 merge_collector(qi, collector)?;
                 Ok(())
             };
@@ -1439,16 +1471,16 @@ struct CachedFlatList {
     id_bytes_len: i32,
     d: usize,
     list: Arc<FlatListData>,
+    cosine_norms: Option<Box<[f32]>>,
 }
 
-impl CachedFlatList {
+impl FlatListData {
     fn retained_bytes(&self) -> usize {
         size_of::<FlatListData>()
             + 2 * size_of::<usize>()
-            + self.list.ids.capacity() * size_of::<i64>()
-            + self.list.payload.storage.capacity() * size_of::<f32>()
+            + self.ids.capacity() * size_of::<i64>()
+            + self.payload.storage.capacity() * size_of::<f32>()
             + self
-                .list
                 .payload
                 .decoded_vectors
                 .as_ref()
@@ -1464,6 +1496,7 @@ struct FlatListCache {
     order: VecDeque<usize>,
     capacity_bytes: usize,
     retained_bytes: usize,
+    norm_bytes: usize,
 }
 
 impl FlatListCache {
@@ -1487,20 +1520,61 @@ impl FlatListCache {
             order,
             capacity_bytes: budget - fixed,
             retained_bytes: 0,
+            norm_bytes: 0,
         })
     }
 
     fn remove(&mut self, list_id: usize) {
         if let Some(entry) = self.entries[list_id].take() {
-            self.retained_bytes -= entry.retained_bytes();
+            let norms = entry.cosine_norms.as_deref().map_or(0, size_of_val);
+            self.norm_bytes -= norms;
+            self.retained_bytes -= entry.list.retained_bytes() + norms;
+        }
+    }
+
+    fn prepare_cosine_norms(&mut self, lists: &[Arc<FlatListData>], d: usize) {
+        for list in lists {
+            let Some(entry) = &mut self.entries[list.list_id] else {
+                continue;
+            };
+            let bytes = list.ids.len().saturating_mul(size_of::<f32>());
+            if entry.cosine_norms.is_none()
+                && bytes != 0
+                && bytes <= self.capacity_bytes - self.retained_bytes
+            {
+                entry.cosine_norms = Some(
+                    list.vectors()
+                        .chunks_exact(d)
+                        .map(|vector| fvec_norm_l2sqr(vector).sqrt())
+                        .collect(),
+                );
+                self.retained_bytes += bytes;
+                self.norm_bytes += bytes;
+            }
         }
     }
 
     fn insert(&mut self, entry: CachedFlatList) {
-        let bytes = entry.retained_bytes();
+        let bytes = entry.list.retained_bytes();
         let list_id = entry.list.list_id;
         if bytes > self.capacity_bytes || self.entries[list_id].is_some() {
             return;
+        }
+        // Drop optional norms before evicting decoded posting lists.
+        if bytes > self.capacity_bytes - self.retained_bytes && self.norm_bytes > 0 {
+            for &id in &self.order {
+                if let Some(norms) = self.entries[id]
+                    .as_mut()
+                    .and_then(|e| e.cosine_norms.take())
+                {
+                    let freed = size_of_val(norms.as_ref());
+                    self.norm_bytes -= freed;
+                    self.retained_bytes -= freed;
+                    if bytes <= self.capacity_bytes - self.retained_bytes || self.norm_bytes == 0 {
+                        break;
+                    }
+                }
+            }
         }
         while bytes > self.capacity_bytes - self.retained_bytes {
             let oldest = self.order.pop_front().expect("nonempty cache over budget");
@@ -1587,8 +1661,9 @@ fn scan_flat_list<C: Collector>(
     metric: MetricType,
     filter: Option<&dyn RowIdFilter>,
     collector: &mut C,
+    norms: Option<&[f32]>,
 ) -> io::Result<()> {
-    scan_flat_rows(
+    scan_flat_rows_with_norms(
         query,
         &list.ids,
         list.vectors(),
@@ -1596,6 +1671,7 @@ fn scan_flat_list<C: Collector>(
         metric,
         filter,
         collector,
+        norms,
     )
 }
 
@@ -1608,6 +1684,49 @@ fn scan_flat_rows<C: Collector>(
     filter: Option<&dyn RowIdFilter>,
     collector: &mut C,
 ) -> io::Result<()> {
+    scan_flat_rows_with_norms(query, ids, vectors, d, metric, filter, collector, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_flat_rows_with_norms<C: Collector>(
+    query: &[f32],
+    ids: &[i64],
+    vectors: &[f32],
+    d: usize,
+    metric: MetricType,
+    filter: Option<&dyn RowIdFilter>,
+    collector: &mut C,
+    vector_norms: Option<&[f32]>,
+) -> io::Result<()> {
+    debug_assert!(vector_norms.is_none_or(|norms| norms.len() == ids.len()));
+    // In cosine mode this caches the query norm once per list instead of
+    // recomputing it for every candidate vector.
+    let distance_context = QueryDistance::new(query, metric);
+    // Cached cosine lists can share query loads across four candidates. Keep
+    // heap insertion in row order, including ties, and retain the filtered and
+    // streaming paths so sparse predicates do not compute rejected vectors.
+    if !C::VALIDATE_COSINE_INPUTS && metric == MetricType::Cosine && filter.is_none() {
+        if let Some(norms) = vector_norms {
+            let mut row = 0;
+            while row + 4 <= ids.len() {
+                let batch = std::array::from_fn(|i| &vectors[(row + i) * d..(row + i + 1) * d]);
+                let distances = distance_context
+                    .cosine_distances_to_four(batch, std::array::from_fn(|i| norms[row + i]));
+                for (i, distance) in distances.into_iter().enumerate() {
+                    collector.push(ids[row + i], distance)?;
+                }
+                row += 4;
+            }
+            for local_idx in row..ids.len() {
+                let vector = &vectors[local_idx * d..(local_idx + 1) * d];
+                collector.push(
+                    ids[local_idx],
+                    distance_context.distance_to(vector, Some(norms[local_idx])),
+                )?;
+            }
+            return Ok(());
+        }
+    }
     // A short vector cannot stop before the first 128-component L2 probe.
     // Score four rows together to share query loads and independent SIMD
     // accumulators; preserve the scalar kernel's bits and row admission order.
@@ -1631,9 +1750,6 @@ fn scan_flat_rows<C: Collector>(
             start += 4;
         }
     }
-    // In cosine mode this caches the query norm once per list instead of
-    // recomputing it for every candidate vector.
-    let distance_context = QueryDistance::new(query, metric);
     for (local_idx, &id) in ids.iter().enumerate().skip(start) {
         if filter.is_some_and(|value| !value.contains(id)) {
             continue;
@@ -1659,7 +1775,10 @@ fn scan_flat_rows<C: Collector>(
                 }
             }
         } else {
-            distance_context.distance_to(vector, vector_norm)
+            distance_context.distance_to(
+                vector,
+                vector_norm.or_else(|| vector_norms.map(|norms| norms[local_idx])),
+            )
         };
         collector.push(id, distance)?;
     }
@@ -2011,6 +2130,47 @@ mod tests {
         fn pos(&self) -> u64 {
             self.bytes.len() as u64
         }
+    }
+
+    #[test]
+    fn cached_cosine_preserves_parallel_cutoff_ties() {
+        let d = 16;
+        let mut index = balanced_flat_index(d, 2, 32768);
+        index.metric = MetricType::Cosine;
+        for list in &mut index.vectors {
+            for vector in list.chunks_exact_mut(d) {
+                vector.fill(0.0);
+                vector[1] = 1.0;
+            }
+        }
+        index.vectors[1][d] = 1.0;
+        index.vectors[1][d + 1] = 0.0;
+        let bytes = serialized_flat_index(&index);
+        let mut baseline = IVFFlatIndexReader::open(Cursor::new(bytes.clone())).unwrap();
+        let mut cached = IVFFlatIndexReader::open_with_options(
+            Cursor::new(bytes),
+            VectorIndexReaderOptions::new(16 << 20),
+        )
+        .unwrap();
+        let mut query = [0.0; 16];
+        query[0] = 1.0;
+        let expected = baseline.search(&query, 2, 2).unwrap();
+        assert_eq!(expected.1, [0.0, 1.0]);
+        for _ in 0..2 {
+            assert_eq!(cached.search(&query, 2, 2).unwrap(), expected);
+        }
+        let (lists, reads) = cached.read_scan_lists(&[0, 1]).unwrap();
+        assert_eq!(reads, 0);
+        assert!(lists.iter().all(
+            |list| cached.list_cache.as_ref().unwrap().entries[list.list_id]
+                .as_ref()
+                .unwrap()
+                .cosine_norms
+                .as_ref()
+                .unwrap()
+                .len()
+                == list.ids.len()
+        ));
     }
 
     #[test]
@@ -2544,7 +2704,7 @@ mod tests {
         assert_eq!(reads, 0);
         assert!(Arc::ptr_eq(&first[0], &again[1]));
         let cache = reader.list_cache.as_mut().unwrap();
-        let bytes_per_list = cache.entries[0].as_ref().unwrap().retained_bytes();
+        let bytes_per_list = cache.entries[0].as_ref().unwrap().list.retained_bytes();
         cache.capacity_bytes = bytes_per_list * 2;
         reader.read_scan_lists(&[2]).unwrap();
         let cache = reader.list_cache.as_ref().unwrap();
@@ -2585,6 +2745,51 @@ mod tests {
             reader.search(query, 10, 4).unwrap(),
             uncached.search(query, 10, 4).unwrap()
         );
+    }
+
+    #[test]
+    fn cosine_norms_yield_to_posting_lists_for_batch_and_range() {
+        use crate::range::{Bound, DistanceBand};
+
+        let mut index = balanced_flat_index(16, 4, 37);
+        index.metric = MetricType::Cosine;
+        let mut reader = IVFFlatIndexReader::open_with_options(
+            Cursor::new(serialized_flat_index(&index)),
+            VectorIndexReaderOptions::new(1 << 20),
+        )
+        .unwrap();
+        let list_ids = [0, 1, 2, 3];
+        let payload_bytes = reader
+            .read_inverted_lists(&list_ids)
+            .unwrap()
+            .iter()
+            .map(FlatListData::retained_bytes)
+            .sum();
+        reader.list_cache.as_mut().unwrap().capacity_bytes = payload_bytes;
+        let q = &index.vectors[0][..16];
+        let params = VectorRangeSearchParams::new(
+            DistanceBand::from_raw(Bound::Unbounded, Bound::Unbounded, MetricType::Cosine).unwrap(),
+            4,
+        );
+        reader.search(q, 2, 1).unwrap();
+        assert!(reader.list_cache.as_ref().unwrap().norm_bytes > 0);
+        search_batch_ivfflat_reader(&mut reader, q, 1, 2, 4).unwrap();
+        assert_eq!(reader.list_cache.as_ref().unwrap().norm_bytes, 0);
+        assert_eq!(
+            reader
+                .range_search(q, params)
+                .unwrap()
+                .call_stats()
+                .list_reads(),
+            0
+        );
+
+        // Even with spare capacity, batch and range scans never request cached norms.
+        reader.list_cache = FlatListCache::new(4, 1 << 20);
+        reader.range_search(q, params).unwrap();
+        search_batch_ivfflat_reader(&mut reader, q, 1, 2, 4).unwrap();
+        assert_eq!(reader.list_cache.as_ref().unwrap().norm_bytes, 0);
+        assert_eq!(reader.read_scan_lists(&list_ids).unwrap().1, 0);
     }
 
     #[test]
