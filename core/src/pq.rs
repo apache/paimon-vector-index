@@ -41,6 +41,7 @@ use std::sync::OnceLock;
 /// let mut pq = ProductQuantizer::new(12, 2);
 /// pq.chunk_offsets = vec![0, 4, 12];
 /// ```
+#[derive(Clone)]
 pub struct ProductQuantizer {
     d: usize,
     m: usize,
@@ -1379,6 +1380,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn uncached_transpose_preserves_scores() {
+        let mut pq = ProductQuantizer::new(8, 2);
+        let values = (0..8 * pq.ksub()).map(|i| (i % 37) as f32).collect();
+        pq.set_centroids(values);
+        let query = [1.0; 8];
+        let mut expected = vec![0.0; pq.m() * pq.ksub()];
+        pq.compute_inner_product_table(&query, &mut expected);
+        pq.set_transpose_caching(false);
+        let mut actual = vec![0.0; expected.len()];
+        pq.compute_inner_product_table(&query, &mut actual);
+        assert_eq!(actual, expected);
+        assert!(pq.transposed_codebook_cache.get().is_none());
     }
 
     #[test]

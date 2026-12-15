@@ -273,6 +273,17 @@ pub struct IVFRQIndexReader<R: SeekRead> {
     pub num_bits: usize,
     pub rotation_type: u32,
     pub factor_layout: u32,
+    metadata: std::sync::Arc<IVFRQMetadata>,
+    batch_read_limit: usize,
+    stream_chunk_bytes: usize,
+    last_search_stats: IVFRQSearchStats,
+    loaded: bool,
+}
+
+/// Metadata shared by search handles. Use [`IVFRQIndexReader::metadata_mut`]
+/// to borrow multiple fields together or take ownership of one field.
+#[derive(Clone)]
+pub struct IVFRQMetadata {
     pub quantizer_centroids: Vec<f32>,
     pub quantizer_centroid_norms: Vec<f32>,
     pub list_offsets: Vec<i64>,
@@ -280,10 +291,53 @@ pub struct IVFRQIndexReader<R: SeekRead> {
     pub list_id_bytes_lens: Vec<i32>,
     quantizer: RaBitQuantizer,
     rotation: Option<RQRotation>,
-    batch_read_limit: usize,
-    stream_chunk_bytes: usize,
-    last_search_stats: IVFRQSearchStats,
-    loaded: bool,
+}
+
+impl<R: SeekRead> std::ops::Deref for IVFRQIndexReader<R> {
+    type Target = IVFRQMetadata;
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
+}
+
+impl<R: SeekRead> std::ops::DerefMut for IVFRQIndexReader<R> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.metadata_mut()
+    }
+}
+
+impl<R: SeekRead> IVFRQIndexReader<R> {
+    /// Borrow the metadata once to access disjoint fields together, e.g.
+    /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
+    /// The first mutation while searchers share this metadata clones it.
+    pub fn metadata_mut(&mut self) -> &mut IVFRQMetadata {
+        std::sync::Arc::make_mut(&mut self.metadata)
+    }
+
+    pub(crate) fn fork_for_search(&self) -> io::Result<Option<Self>> {
+        let Some(reader) = self.reader.try_clone_reader()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            reader,
+            d: self.d,
+            padded_d: self.padded_d,
+            nlist: self.nlist,
+            metric: self.metric,
+            total_vectors: self.total_vectors,
+            rotation_seed: self.rotation_seed,
+            rotation_rounds: self.rotation_rounds,
+            plane_size: self.plane_size,
+            num_bits: self.num_bits,
+            rotation_type: self.rotation_type,
+            factor_layout: self.factor_layout,
+            metadata: self.metadata.clone(),
+            batch_read_limit: self.batch_read_limit,
+            stream_chunk_bytes: self.stream_chunk_bytes,
+            last_search_stats: Default::default(),
+            loaded: self.loaded,
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -502,13 +556,15 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
             num_bits,
             rotation_type,
             factor_layout,
-            quantizer_centroids: Vec::new(),
-            quantizer_centroid_norms: Vec::new(),
-            list_offsets: Vec::new(),
-            list_counts: Vec::new(),
-            list_id_bytes_lens: Vec::new(),
-            quantizer: RaBitQuantizer::new(d, num_bits),
-            rotation: None,
+            metadata: std::sync::Arc::new(IVFRQMetadata {
+                quantizer_centroids: Vec::new(),
+                quantizer_centroid_norms: Vec::new(),
+                list_offsets: Vec::new(),
+                list_counts: Vec::new(),
+                list_id_bytes_lens: Vec::new(),
+                quantizer: RaBitQuantizer::new(d, num_bits),
+                rotation: None,
+            }),
             batch_read_limit: MAX_RQ_BATCH_READ_BYTES,
             stream_chunk_bytes: MAX_RQ_STREAM_BYTES,
             last_search_stats: IVFRQSearchStats::default(),
@@ -958,7 +1014,7 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
             .map(|query| {
                 kmeans::find_topk_checked(
                     query,
-                    &self.quantizer_centroids,
+                    &self.metadata.quantizer_centroids,
                     self.nlist,
                     self.d,
                     nprobe,
@@ -1055,17 +1111,17 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
             let scan_one =
                 |list: &RQReadList, query_index: usize, distance: f32| -> io::Result<()> {
                     let terms = range_query_terms(
-                        &self.quantizer,
+                        &self.metadata.quantizer,
                         distance,
                         query_norms.get(query_index).copied().unwrap_or(0.0),
-                        self.quantizer_centroid_norms[list.list_id],
+                        self.metadata.quantizer_centroid_norms[list.list_id],
                         self.metric,
                     )?;
                     let mut collector =
                         RangeCollector::with_output(params.band(), query_index, output.clone());
                     scan_range_blocked_list(
                         list,
-                        &self.quantizer,
+                        &self.metadata.quantizer,
                         &query_contexts[query_index],
                         terms,
                         filter,

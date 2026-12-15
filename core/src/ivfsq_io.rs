@@ -190,14 +190,59 @@ pub struct IVFSQIndexReader<R: SeekRead> {
     pub nlist: usize,
     pub metric: MetricType,
     pub total_vectors: i64,
+    metadata: std::sync::Arc<IVFSQMetadata>,
+    loaded: bool,
+    list_cache: Option<Arc<std::sync::Mutex<SqListCache>>>,
+}
+
+/// Metadata shared by search handles. Use [`IVFSQIndexReader::metadata_mut`]
+/// to borrow multiple fields together or take ownership of one field.
+#[derive(Clone)]
+pub struct IVFSQMetadata {
     pub sq: ScalarQuantizer,
     pub list_sqs: Vec<ScalarQuantizer>,
     pub quantizer_centroids: Vec<f32>,
     pub list_offsets: Vec<i64>,
     pub list_counts: Vec<i32>,
     pub list_id_bytes_lens: Vec<i32>,
-    loaded: bool,
-    list_cache: Option<SqListCache>,
+}
+
+impl<R: SeekRead> std::ops::Deref for IVFSQIndexReader<R> {
+    type Target = IVFSQMetadata;
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
+}
+
+impl<R: SeekRead> std::ops::DerefMut for IVFSQIndexReader<R> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.metadata_mut()
+    }
+}
+
+impl<R: SeekRead> IVFSQIndexReader<R> {
+    /// Borrow the metadata once to access disjoint fields together, e.g.
+    /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
+    /// The first mutation while searchers share this metadata clones it.
+    pub fn metadata_mut(&mut self) -> &mut IVFSQMetadata {
+        std::sync::Arc::make_mut(&mut self.metadata)
+    }
+
+    pub(crate) fn fork_for_search(&self) -> io::Result<Option<Self>> {
+        let Some(reader) = self.reader.try_clone_reader()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            reader,
+            d: self.d,
+            nlist: self.nlist,
+            metric: self.metric,
+            total_vectors: self.total_vectors,
+            metadata: self.metadata.clone(),
+            loaded: self.loaded,
+            list_cache: self.list_cache.clone(),
+        }))
+    }
 }
 
 impl<R: SeekRead> IVFSQIndexReader<R> {
@@ -396,6 +441,8 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
         }
 
         let resident = size_of::<Self>()
+            + size_of::<IVFSQMetadata>()
+            + 2 * size_of::<usize>()
             + quantizer_centroids.capacity() * size_of::<f32>()
             + list_offsets.capacity() * size_of::<i64>()
             + list_counts.capacity() * size_of::<i32>()
@@ -406,7 +453,8 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                 .map(|sq| (sq.mins.capacity() + sq.maxs.capacity()) * size_of::<f32>())
                 .sum::<usize>();
         let list_cache =
-            SqListCache::new(nlist, options.memory_budget_bytes.saturating_sub(resident));
+            SqListCache::new(nlist, options.memory_budget_bytes.saturating_sub(resident))
+                .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
 
         let mut reader = crate::search_stats::ObservedReader::new(reader);
         reader.preload.budget = options.memory_budget_bytes.saturating_sub(resident);
@@ -416,12 +464,14 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             nlist,
             metric,
             total_vectors,
-            sq,
-            list_sqs,
-            quantizer_centroids,
-            list_offsets,
-            list_counts,
-            list_id_bytes_lens,
+            metadata: std::sync::Arc::new(IVFSQMetadata {
+                sq,
+                list_sqs,
+                quantizer_centroids,
+                list_offsets,
+                list_counts,
+                list_id_bytes_lens,
+            }),
             loaded: true,
             list_cache,
         })
@@ -438,7 +488,8 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             return Ok(false);
         }
         // The encoded image and decoded FIFO share the same budget.
-        self.list_cache = SqListCache::new(self.nlist, self.reader.preload.budget);
+        self.list_cache = SqListCache::new(self.nlist, self.reader.preload.budget)
+            .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
         Ok(true)
     }
 
@@ -546,7 +597,7 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     "IVF-SQ list ID out of range",
                 ));
             }
-            let cache = self.list_cache.as_mut().unwrap();
+            let mut cache = self.list_cache.as_ref().unwrap().lock().unwrap();
             if let Some(entry) = &cache.entries[list_id] {
                 if entry.offset == self.list_offsets[list_id]
                     && entry.count == self.list_counts[list_id]
@@ -576,12 +627,13 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             reads = loaded.iter().filter(|list| !list.ids.is_empty()).count();
             for ((position, list_id), list) in misses.into_iter().zip(loaded) {
                 let mut list = SqScanList::from(list);
-                let cache = self.list_cache.as_mut().unwrap();
-                let cacheable = list.retained_bytes() <= cache.capacity_bytes
+                let cache = self.list_cache.as_ref().unwrap();
+                let capacity = cache.lock().unwrap().capacity_bytes;
+                let cacheable = list.retained_bytes() <= capacity
                     && list.codes.retain_with(&self.reader.allocator).is_ok();
                 let list = Arc::new(list);
                 if cacheable {
-                    cache.insert(CachedSqList {
+                    cache.lock().unwrap().insert(CachedSqList {
                         offset: self.list_offsets[list_id],
                         count: self.list_counts[list_id],
                         id_bytes_len: self.list_id_bytes_lens[list_id],
@@ -637,7 +689,7 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             &mut self.reader,
             id_offset,
             count,
-            self.list_id_bytes_lens[list_id] as usize,
+            self.metadata.list_id_bytes_lens[list_id] as usize,
             "IVF-SQ",
         )?;
         let retained_id_bytes = ids.len().checked_mul(size_of::<i64>()).ok_or_else(|| {
@@ -1023,8 +1075,12 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     &queries[query_index * dimension..(query_index + 1) * dimension],
                     &list.ids,
                     &list.codes,
-                    &self.quantizer_centroids[list_id * dimension..(list_id + 1) * dimension],
-                    self.list_sqs.get(list_id).unwrap_or(&self.sq),
+                    &self.metadata.quantizer_centroids
+                        [list_id * dimension..(list_id + 1) * dimension],
+                    self.metadata
+                        .list_sqs
+                        .get(list_id)
+                        .unwrap_or(&self.metadata.sq),
                     metric,
                     selection,
                     scratch,
@@ -2187,7 +2243,7 @@ mod tests {
         let offset = cached.list_offsets[1];
         cached.list_offsets[1] = bytes.len() as i64 + 1;
         assert!(cached.read_scan_lists(&[1]).is_err());
-        assert!(cached.list_cache.as_ref().unwrap().entries[1].is_none());
+        assert!(cached.list_cache.as_ref().unwrap().lock().unwrap().entries[1].is_none());
         cached.list_offsets[1] = offset;
         let expected = cached.read_scan_lists(&[1]).unwrap();
         // Even a warmed entry must not hide an edited offset.

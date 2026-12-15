@@ -1883,9 +1883,10 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             return builder.build();
         }
         self.ensure_loaded()?;
+        let metadata = &**self;
         let prepare_query = |(query_index, query): (usize, &[f32])| {
             let normalized = prepare_range_queries(query, self.d, self.metric)?;
-            let prepared = if let Some(opq) = &self.opq {
+            let prepared = if let Some(opq) = &metadata.opq {
                 let mut rotated = normalized.to_vec();
                 opq.apply(normalized.as_ref(), &mut rotated);
                 if rotated.iter().any(|value| !value.is_finite()) {
@@ -1900,7 +1901,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             };
             let probes = kmeans::find_topk_checked(
                 &prepared,
-                &self.quantizer_centroids,
+                &metadata.quantizer_centroids,
                 self.nlist,
                 self.d,
                 nprobe,
@@ -2919,14 +2920,13 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
             IvfPqBatchTableReuseMode::On => true,
             IvfPqBatchTableReuseMode::Auto => nq >= MIN_EPHEMERAL_PRECOMPUTE_QUERIES,
         };
+    let pq = &reader.pq;
     let all_ip_tables: Vec<Vec<f32>> = if use_precomputed {
         (0..nq)
             .into_par_iter()
             .map(|qi| {
                 let mut t = vec![0.0f32; m * ksub];
-                reader
-                    .pq
-                    .compute_inner_product_table(&processed[qi * d..(qi + 1) * d], &mut t);
+                pq.compute_inner_product_table(&processed[qi * d..(qi + 1) * d], &mut t);
                 t
             })
             .collect()
@@ -3086,6 +3086,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
         let loaded_lists_result =
             reader.read_inverted_list_payloads(&unique_lists[batch_start..batch_end]);
         let loaded_lists = end_read_metrics_on_error(reader, loaded_lists_result, timing_enabled)?;
+        let metadata = &**reader;
         let precomputed_table = reader.precomputed_table();
         timing.decode += elapsed_since(read_decode_started);
         let prepare_started = timing_enabled.then(Instant::now);
@@ -3109,7 +3110,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                         .get(list.list_id as u32)
                         .copied()
                         .unwrap_or_default(),
-                    reader.pq.nbits(),
+                    metadata.pq.nbits(),
                     reader.transposed_codes,
                     m,
                 );
@@ -3157,7 +3158,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                 ));
         let ephemeral_precomputed_tables = if use_ephemeral_precomputed {
             let pq_norms = stable_pq_norms
-                .get_or_insert_with(|| compute_stable_ephemeral_pq_norms(&reader.pq));
+                .get_or_insert_with(|| compute_stable_ephemeral_pq_norms(&metadata.pq));
             loaded_lists
                 .par_iter()
                 .zip(&matching_rows_by_list)
@@ -3165,8 +3166,8 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                     let mut table = Vec::new();
                     if has_matching_rows(rows.as_ref()) {
                         fill_stable_ephemeral_list_table(
-                            &reader.quantizer_centroids[list.list_id * d..(list.list_id + 1) * d],
-                            &reader.pq,
+                            &metadata.quantizer_centroids[list.list_id * d..(list.list_id + 1) * d],
+                            &metadata.pq,
                             pq_norms,
                             &mut table,
                         );
@@ -3205,9 +3206,9 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                     metric,
                     by_residual,
                     transposed_codes: reader.transposed_codes,
-                    pq: &reader.pq,
-                    quantizer_centroids: &reader.quantizer_centroids,
-                    precomputed_table,
+                    pq: &metadata.pq,
+                    quantizer_centroids: &metadata.quantizer_centroids,
+                    precomputed_table: precomputed_table,
                 };
                 let mut heap = TopKHeap::new(k);
                 let mut scratch = ReaderScanScratch::default();
@@ -3221,7 +3222,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                                 && !ephemeral_precomputed_tables[position].is_empty()
                         });
                 if query_uses_ephemeral_precomputed {
-                    fill_stable_ephemeral_query_table(query, &reader.pq, &mut scratch.ip_table);
+                    fill_stable_ephemeral_query_table(query, &metadata.pq, &mut scratch.ip_table);
                 }
                 for (probe_rank, &list_id) in
                     all_probe_indices[qi].iter().enumerate().skip(probe_start)
@@ -3244,8 +3245,8 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                             &ephemeral_precomputed_tables[position],
                             &scratch.ip_table,
                             query,
-                            &reader.quantizer_centroids[list_id * d..(list_id + 1) * d],
-                            &reader.pq,
+                            &metadata.quantizer_centroids[list_id * d..(list_id + 1) * d],
+                            &metadata.pq,
                             &mut scratch.sim_table,
                         );
                         scan_reader_codes(
@@ -3254,7 +3255,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                             &loaded_lists[position].ids,
                             m,
                             ksub,
-                            reader.pq.nbits(),
+                            metadata.pq.nbits(),
                             reader.transposed_codes,
                             dis0,
                             matching_rows_by_list[position].as_ref(),

@@ -39,8 +39,8 @@ use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::ops::{Index, IndexMut};
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const DISKANN_MAGIC: u32 = 0x4E4E4144; // "DANN"
@@ -476,13 +476,13 @@ pub struct DiskAnnIndexReader<R: SeekRead> {
     read_capabilities: SeekReadCapabilities,
     effective_read_tier: DeploymentProfile,
     random_read_latency: Duration,
-    hot_adjacency: SharedBuffer<u8>,
-    // A completed admission decision (including rejection) is inherited by query clones.
-    adjacency_preload_checked: bool,
     allocator: Option<Arc<dyn MemoryAllocator>>,
     pub(crate) transient_adjacency: Option<Arc<Vec<u8>>>,
     row_id_order: Arc<Mutex<RowIdOrderState>>,
     pub(crate) query_scratch: Box<DiskAnnQueryScratch>,
+    // Once shared, use the same traversal policy even if a different handle
+    // publishes the graph prefix. None keeps the standalone reader adaptive.
+    shared_resident_traversal: Option<bool>,
     pub(crate) last_search_stats: DiskAnnSearchStats,
     pub(crate) batch_workers: Vec<DiskAnnIndexReader<R>>,
     pub(crate) calibrated_l_search: Option<usize>,
@@ -496,6 +496,33 @@ struct DiskAnnResidentData {
     adjacency_validation: AdjacencyValidationCache,
     adjacency_cache: SharedWindowCache,
     raw_vector_cache: SharedWindowCache,
+    hot_adjacency: OnceLock<SharedBuffer<u8>>,
+    changing_budget: AtomicBool,
+}
+
+// Prefix loading, row-ID decoding and temporary graph loans all resize the
+// same two caches. Claim the budget without waiting: a storage callback may
+// reenter search, in which case the nested query uses the existing caches.
+struct BudgetClaim(Arc<DiskAnnResidentData>);
+
+impl DiskAnnResidentData {
+    fn try_claim_budget(self: &Arc<Self>) -> Option<BudgetClaim> {
+        self.changing_budget
+            .compare_exchange(
+                false,
+                true,
+                AtomicOrdering::Acquire,
+                AtomicOrdering::Relaxed,
+            )
+            .ok()
+            .map(|_| BudgetClaim(Arc::clone(self)))
+    }
+}
+
+impl Drop for BudgetClaim {
+    fn drop(&mut self) {
+        self.0.changing_budget.store(false, AtomicOrdering::Release);
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -1531,12 +1558,11 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             header,
             resident: None,
             resident_plan,
+            shared_resident_traversal: None,
             options,
             read_capabilities,
             effective_read_tier,
             random_read_latency,
-            hot_adjacency: SharedBuffer::default(),
-            adjacency_preload_checked: false,
             allocator: None,
             transient_adjacency: None,
             row_id_order: Arc::new(Mutex::new(RowIdOrderState::NotLoaded)),
@@ -1590,6 +1616,8 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .degree_and_flags
             .retain_with(&self.allocator)?;
         self.resident = Some(Arc::new(DiskAnnResidentData {
+            hot_adjacency: OnceLock::new(),
+            changing_budget: AtomicBool::new(false),
             pq,
             row_ids,
             pq_codes,
@@ -1673,6 +1701,13 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         resident.raw_vector_cache.set_total_capacity(raw_bytes)
     }
 
+    fn hot_adjacency(&self) -> &[u8] {
+        self.resident
+            .as_ref()
+            .and_then(|data| data.hot_adjacency.get())
+            .map_or(&[], |bytes| &bytes[..])
+    }
+
     fn loaded_row_id_order_bytes(&self) -> io::Result<usize> {
         let state = self
             .row_id_order
@@ -1700,8 +1735,12 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             // A storage adapter can run another query on the loader's worker.
             // Let that query scan the resident row IDs instead of waiting for us.
             RowIdOrderState::Loading | RowIdOrderState::UnavailableByBudget => return Ok(None),
-            RowIdOrderState::NotLoaded => *state = RowIdOrderState::Loading,
+            RowIdOrderState::NotLoaded => {}
         }
+        let Some(_claim) = self.resident.as_ref().unwrap().try_claim_budget() else {
+            return Ok(None);
+        };
+        *state = RowIdOrderState::Loading;
         drop(state);
         let result = self.load_row_id_order();
         let mut state = self
@@ -1720,7 +1759,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         let peak_bytes = row_id_order_peak_bytes(
             &self.header,
             self.resident_plan.steady_bytes,
-            self.hot_adjacency.len(),
+            self.hot_adjacency().len(),
         )?;
         if peak_bytes > self.options.max_resident_bytes {
             return Ok(None);
@@ -1759,7 +1798,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         let steady_bytes = self
             .resident_plan
             .steady_bytes
-            .checked_add(self.hot_adjacency.len())
+            .checked_add(self.hot_adjacency().len())
             .and_then(|bytes| bytes.checked_add(order_bytes))
             .ok_or_else(|| invalid_data("DiskANN filtered resident size overflows usize"))?;
         self.resize_shared_cache_budgets(
@@ -1768,12 +1807,56 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         loaded
     }
 
+    pub(crate) fn is_shared(&self) -> bool {
+        self.shared_resident_traversal.is_some()
+    }
+
+    pub(crate) fn use_resident_traversal(&self) -> bool {
+        self.shared_resident_traversal
+            .unwrap_or_else(|| self.adjacency_fully_preloaded())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_cache_budget(&self) -> impl Drop {
+        self.resident.as_ref().unwrap().try_claim_budget().unwrap()
+    }
+
+    pub(crate) fn enable_shared_search(&mut self, resident_traversal: bool) {
+        // A scratch cache must not pin pages evicted by another handle.
+        self.shared_resident_traversal = Some(resident_traversal);
+        self.query_scratch.recycle_window_caches();
+        for worker in &mut self.batch_workers {
+            worker.enable_shared_search(resident_traversal);
+        }
+    }
+
     pub fn optimize_for_search(&mut self) -> io::Result<()> {
+        self.preload_adjacency(true)
+    }
+
+    pub(crate) fn prepare_for_query(&mut self) -> io::Result<()> {
+        self.preload_adjacency(false)
+    }
+
+    fn preload_adjacency(&mut self, explicit: bool) -> io::Result<()> {
         self.ensure_resident()?;
-        if self.adjacency_preload_checked
-            || self.options.adjacency_preload_bytes == 0
-            || !self.hot_adjacency.is_empty()
-        {
+        let resident = self.resident.as_ref().unwrap();
+        if self.options.adjacency_preload_bytes == 0 || resident.hot_adjacency.get().is_some() {
+            return Ok(());
+        }
+        let Some(_claim) = resident.try_claim_budget() else {
+            // A storage callback may reenter search while the budget is held.
+            // Queries can proceed cold, but an explicit warm-up must be retryable.
+            if explicit && resident.hot_adjacency.get().is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "DiskANN cache budget is busy, retry adjacency warm-up",
+                ));
+            }
+            return Ok(());
+        };
+        // A different fork may have published between the fast path and the claim.
+        if resident.hot_adjacency.get().is_some() {
             return Ok(());
         }
         let adjacency = self.header.sections.adjacency;
@@ -1798,7 +1881,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         }
         if preload_len == 0 {
             self.resize_shared_cache_budgets(available_bytes)?;
-            self.adjacency_preload_checked = true;
+            resident.hot_adjacency.get_or_init(Default::default);
             return Ok(());
         }
         self.resize_shared_cache_budgets(available_bytes.saturating_sub(preload_len))?;
@@ -1808,10 +1891,6 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             self.reader
                 .pread(&mut [ReadRequest::new(adjacency.offset, payload)])
                 .map_err(|error| map_read_error(error, "adjacency preload"))?;
-            let resident = self
-                .resident
-                .as_ref()
-                .expect("resident sections were loaded before adjacency preload");
             payload
                 .par_chunks_exact(DISKANN_PAGE_SIZE as usize)
                 .enumerate()
@@ -1829,17 +1908,18 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
                 })
         });
         match payload {
-            Ok(payload) => self.hot_adjacency = payload,
+            Ok(payload) => {
+                resident.hot_adjacency.get_or_init(|| payload);
+            }
             Err(error) => {
                 self.resize_shared_cache_budgets(available_bytes)?;
                 if preload_started || error.kind() != io::ErrorKind::OutOfMemory {
-                    // Storage failures (including I/O OutOfMemory) remain retryable; only a completed admission
-                    // decision is inherited by future query clones.
+                    // Storage failures leave the preload retryable.
                     return Err(error);
                 }
+                resident.hot_adjacency.get_or_init(Default::default);
             }
         }
-        self.adjacency_preload_checked = true;
         Ok(())
     }
 
@@ -1877,7 +1957,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             max_ranges_per_read: self.read_capabilities.max_ranges_per_pread,
             graph_beam_width: plan.graph_beam_width,
             filtered_graph_beam_width: plan.filtered_graph_beam_width,
-            adjacency_preload_bytes: self.hot_adjacency.len(),
+            adjacency_preload_bytes: self.hot_adjacency().len(),
             adjacency_cache_bytes,
             raw_vector_cache_bytes,
             memory_budget_bytes: self.options.max_resident_bytes,
@@ -1890,7 +1970,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .read_tier
             .read_plan()
             .with_capabilities(self.read_capabilities);
-        if self.adjacency_fully_preloaded() {
+        if self.use_resident_traversal() {
             // No graph I/O remains to amortize across a beam. Updating the
             // frontier after each expansion avoids processing stale beam
             // selections while preserving the retained-list convergence rule.
@@ -1921,13 +2001,16 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .as_ref()
             .ok_or_else(|| invalid_data("DiskANN resident state is missing"))?
             .clone();
+        let Some(_claim) = resident.try_claim_budget() else {
+            return operation(None, workers);
+        };
         let cache_bytes = resident
             .raw_vector_cache
             .total_capacity()
             .saturating_add(resident.adjacency_cache.total_capacity());
         let length = cache_bytes.saturating_sub(64).min(16 * 1024 * 1024).min(
             (self.header.sections.adjacency.length as usize)
-                .saturating_sub(self.hot_adjacency.len()),
+                .saturating_sub(self.hot_adjacency().len()),
         ) / DISKANN_PAGE_SIZE as usize
             * DISKANN_PAGE_SIZE as usize;
         if length == 0 {
@@ -1952,10 +2035,10 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .map_err(|_| invalid_data("DiskANN transient prefix allocation failed"))?;
         payload.resize(length, 0);
         self.pread_ranges(&mut [ReadRequest::new(
-            self.header.sections.adjacency.offset + self.hot_adjacency.len() as u64,
+            self.header.sections.adjacency.offset + self.hot_adjacency().len() as u64,
             &mut payload,
         )])?;
-        let first_page = self.hot_adjacency.len() / DISKANN_PAGE_SIZE as usize;
+        let first_page = self.hot_adjacency().len() / DISKANN_PAGE_SIZE as usize;
         for (index, page) in payload.chunks_exact(DISKANN_PAGE_SIZE as usize).enumerate() {
             self.validate_adjacency_page(first_page + index, page)?;
         }
@@ -1986,20 +2069,21 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         let relative =
             usize::try_from(offset.checked_sub(self.header.sections.adjacency.offset)?).ok()?;
         let end = relative.checked_add(length)?;
-        self.hot_adjacency.get(relative..end).or_else(|| {
-            self.transient_adjacency.as_ref()?.get(
-                relative.checked_sub(self.hot_adjacency.len())?
-                    ..end.checked_sub(self.hot_adjacency.len())?,
-            )
+        let hot = self.hot_adjacency();
+        hot.get(relative..end).or_else(|| {
+            self.transient_adjacency
+                .as_ref()?
+                .get(relative.checked_sub(hot.len())?..end.checked_sub(hot.len())?)
         })
     }
 
     pub(crate) fn adjacency_fully_preloaded(&self) -> bool {
-        u64::try_from(self.hot_adjacency.len()).ok() == Some(self.header.sections.adjacency.length)
+        u64::try_from(self.hot_adjacency().len()).ok()
+            == Some(self.header.sections.adjacency.length)
     }
 
     pub(crate) fn try_clone_for_search(&mut self) -> io::Result<Option<Self>> {
-        self.optimize_for_search()?;
+        self.prepare_for_query()?;
         self.try_clone_with_shared_state()
     }
 
@@ -2008,7 +2092,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         self.try_clone_with_shared_state()
     }
 
-    fn try_clone_with_shared_state(&self) -> io::Result<Option<Self>> {
+    pub(crate) fn try_clone_with_shared_state(&self) -> io::Result<Option<Self>> {
         let Some(reader) = self.reader.try_clone_reader()? else {
             return Ok(None);
         };
@@ -2016,14 +2100,13 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             reader,
             header: self.header.clone(),
             resident: self.resident.clone(),
+            shared_resident_traversal: self.shared_resident_traversal,
             resident_plan: self.resident_plan,
             options: self.options,
             read_capabilities: self.read_capabilities,
             effective_read_tier: self.effective_read_tier,
             random_read_latency: self.random_read_latency,
-            hot_adjacency: self.hot_adjacency.clone(),
             transient_adjacency: None,
-            adjacency_preload_checked: self.adjacency_preload_checked,
             allocator: self.allocator.clone(),
             row_id_order: self.row_id_order.clone(),
             query_scratch: Box::default(),
@@ -2036,15 +2119,14 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
     pub(crate) fn refresh_shared_state_from(&mut self, source: &Self) {
         self.header = source.header.clone();
         self.resident = source.resident.clone();
+        self.shared_resident_traversal = source.shared_resident_traversal;
         self.resident_plan = source.resident_plan;
         self.options = source.options;
         self.read_capabilities = source.read_capabilities;
         self.effective_read_tier = source.effective_read_tier;
         self.random_read_latency = source.random_read_latency;
         self.calibrated_l_search = source.calibrated_l_search;
-        self.hot_adjacency = source.hot_adjacency.clone();
         self.transient_adjacency = None;
-        self.adjacency_preload_checked = source.adjacency_preload_checked;
         self.row_id_order = source.row_id_order.clone();
     }
 
@@ -3829,7 +3911,7 @@ mod tests {
         );
         let before = reads.lock().unwrap().len();
         reader.optimize_for_search().unwrap();
-        assert!(reader.hot_adjacency.is_empty());
+        assert!(reader.hot_adjacency().is_empty());
         assert_eq!(
             reads.lock().unwrap().len(),
             before,
@@ -3875,8 +3957,8 @@ mod tests {
             let live = allocator.live.load(AtomicOrdering::SeqCst);
             reader.reader.inner_mut().error = Some(kind);
             assert!(reader.optimize_for_search().is_err());
-            assert!(reader.hot_adjacency.is_empty());
-            assert!(!reader.adjacency_preload_checked);
+            assert!(reader.hot_adjacency().is_empty());
+            assert!(reader.resident().unwrap().hot_adjacency.get().is_none());
             assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), live);
             let expected_capacity = (reader.options.max_resident_bytes
                 - reader.resident_plan.steady_bytes)
@@ -3888,67 +3970,10 @@ mod tests {
             );
             reader.reader.inner_mut().error = None;
             reader.optimize_for_search().unwrap();
-            assert!(!reader.hot_adjacency.is_empty());
+            assert!(!reader.hot_adjacency().is_empty());
             drop(reader);
             assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
         }
-    }
-
-    #[test]
-    fn nested_sparse_filter_scans_while_row_id_order_is_loading() {
-        // Run the second query directly from pread to model a reentrant Rayon
-        // worker deterministically, without relying on scheduling or sleeps.
-        struct NestedInput {
-            bytes: Cursor<Vec<u8>>,
-            on_read: Option<Box<dyn FnOnce() + Send>>,
-        }
-        impl SeekRead for NestedInput {
-            fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
-                if let Some(run) = self.on_read.take() {
-                    run();
-                }
-                self.bytes.pread(ranges)
-            }
-            fn try_clone_reader(&self) -> io::Result<Option<Self>> {
-                Ok(Some(Self {
-                    bytes: self.bytes.clone(),
-                    on_read: None,
-                }))
-            }
-        }
-
-        let mut reader = DiskAnnIndexReader::open(NestedInput {
-            bytes: Cursor::new(admission_fixture()),
-            on_read: None,
-        })
-        .unwrap();
-        let mut nested = reader.try_clone_for_search().unwrap().unwrap();
-        let state = reader.row_id_order.clone();
-        let mut mask = Vec::new();
-        roaring::RoaringTreemap::from_iter([3_u64])
-            .serialize_into(&mut mask)
-            .unwrap();
-        let nested_mask = mask.clone();
-        reader.reader.inner_mut().on_read = Some(Box::new(move || {
-            // Fail promptly if the loader holds the lock across the callback.
-            assert!(matches!(
-                *state.try_lock().unwrap(),
-                RowIdOrderState::Loading
-            ));
-            let (ids, _) = nested
-                .search_with_roaring_filter(&[0.0; 8], 1, 16, &nested_mask)
-                .unwrap();
-            assert_eq!(ids, [3]);
-        }));
-        let (ids, _) = reader
-            .search_with_roaring_filter(&[0.0; 8], 1, 16, &mask)
-            .unwrap();
-        assert_eq!(ids, [3]);
-        assert!(reader.reader.inner_mut().on_read.is_none());
-        assert!(matches!(
-            *reader.row_id_order.lock().unwrap(),
-            RowIdOrderState::Loaded(_)
-        ));
     }
 
     #[test]
@@ -5577,7 +5602,13 @@ mod tests {
             ),
         )
         .unwrap();
-        reader.hot_adjacency = vec![0u8; 16 * 1024].into();
+        reader.ensure_resident().unwrap();
+        reader
+            .resident()
+            .unwrap()
+            .hot_adjacency
+            .set(vec![0u8; 16 * 1024].into())
+            .unwrap();
 
         assert!(reader.ensure_row_id_order().unwrap().is_none());
         let reads_after_first_attempt = reads.lock().unwrap().len();
@@ -6160,7 +6191,7 @@ mod tests {
 
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("tail"));
-        assert!(reader.hot_adjacency.is_empty());
+        assert!(reader.hot_adjacency().is_empty());
     }
 
     #[test]
@@ -6203,13 +6234,13 @@ mod tests {
         let initial_beam_width = reader.vector_read_plan().graph_beam_width;
         reader.optimize_for_search().unwrap();
 
-        assert_eq!(reader.hot_adjacency.len(), expected_preload_bytes);
+        assert_eq!(reader.hot_adjacency().len(), expected_preload_bytes);
         assert!(!reader.adjacency_fully_preloaded());
         assert_eq!(
             reader.vector_read_plan().graph_beam_width,
             initial_beam_width
         );
-        assert!(steady + reader.hot_adjacency.len() <= max_resident_bytes);
+        assert!(steady + reader.hot_adjacency().len() <= max_resident_bytes);
     }
 
     #[test]
@@ -6238,6 +6269,93 @@ mod tests {
             resident_peak_bytes(&header).unwrap() >= row_decode_phase_bytes,
             "the budget must cover serialized row IDs and their decoded representation at once"
         );
+    }
+
+    fn sparse_filter_fixture() -> Vec<u8> {
+        let data = (0..256 * 8)
+            .map(|i| ((i * 31) % 127) as f32)
+            .collect::<Vec<_>>();
+        let mut index = DiskAnnIndex::new(
+            8,
+            MetricType::L2,
+            2,
+            DiskAnnBuildParams {
+                max_degree: 8,
+                build_search_list_size: 16,
+                ..DiskAnnBuildParams::default()
+            },
+        );
+        index.train(&data, 256).unwrap();
+        index.add(&data[..64 * 8], &(0..64).collect::<Vec<_>>());
+        let mut bytes = Vec::new();
+        write_diskann_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn nested_sparse_filter_scans_while_row_id_order_is_loading() {
+        // Run the second query directly from pread to model a reentrant Rayon
+        // worker deterministically, without relying on scheduling or sleeps.
+        struct NestedInput {
+            bytes: Cursor<Vec<u8>>,
+            on_read: Option<Box<dyn FnOnce() + Send>>,
+        }
+        impl SeekRead for NestedInput {
+            fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+                if let Some(run) = self.on_read.take() {
+                    run();
+                }
+                self.bytes.pread(ranges)
+            }
+            fn try_clone_reader(&self) -> io::Result<Option<Self>> {
+                Ok(Some(Self {
+                    bytes: self.bytes.clone(),
+                    on_read: None,
+                }))
+            }
+        }
+
+        let mut reader = DiskAnnIndexReader::open(NestedInput {
+            bytes: Cursor::new(sparse_filter_fixture()),
+            on_read: None,
+        })
+        .unwrap();
+        let mut nested = reader.try_clone_for_filtered_search().unwrap().unwrap();
+        let state = reader.row_id_order.clone();
+        let mut mask = Vec::new();
+        roaring::RoaringTreemap::from_iter([3_u64])
+            .serialize_into(&mut mask)
+            .unwrap();
+        let nested_mask = mask.clone();
+        reader.reader.inner_mut().on_read = Some(Box::new(move || {
+            // Fail promptly if the loader holds the lock across the callback.
+            assert!(matches!(
+                *state.try_lock().unwrap(),
+                RowIdOrderState::Loading
+            ));
+            // Warming a graph must not take the in-flight decode budget.
+            assert_eq!(
+                nested.optimize_for_search().unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            nested.prepare_for_query().unwrap();
+            assert!(nested.hot_adjacency().is_empty());
+            let (ids, _) = nested
+                .search_with_roaring_filter(&[0.0; 8], 1, 16, &nested_mask)
+                .unwrap();
+            assert_eq!(ids, [3]);
+        }));
+        let (ids, _) = reader
+            .search_with_roaring_filter(&[0.0; 8], 1, 16, &mask)
+            .unwrap();
+        assert_eq!(ids, [3]);
+        assert!(reader.reader.inner_mut().on_read.is_none());
+        assert!(matches!(
+            *reader.row_id_order.lock().unwrap(),
+            RowIdOrderState::Loaded(_)
+        ));
+        reader.optimize_for_search().unwrap();
+        assert!(!reader.hot_adjacency().is_empty());
     }
 
     #[test]
@@ -6281,7 +6399,7 @@ mod tests {
             reader.resident.as_ref().unwrap(),
             clone.resident.as_ref().unwrap()
         ));
-        assert_eq!(reader.hot_adjacency.as_ptr(), clone.hot_adjacency.as_ptr());
+        assert!(std::ptr::eq(reader.hot_adjacency(), clone.hot_adjacency()));
     }
 
     #[test]

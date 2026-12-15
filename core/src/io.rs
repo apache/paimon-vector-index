@@ -556,6 +556,19 @@ pub struct IVFPQIndexReader<R: SeekRead> {
     pub metric: MetricType,
     pub by_residual: bool,
     pub total_vectors: i64,
+    metadata: std::sync::Arc<IVFPQMetadata>,
+    host_table: Option<crate::memory::SharedBuffer<f32>>,
+    pub transposed_codes: bool,
+    /// Whether heavy data (centroids, codebooks, offset table) has been loaded
+    loaded: bool,
+    /// Whether file has OPQ rotation matrix
+    has_opq: bool,
+}
+
+/// Metadata shared by search handles. Use [`IVFPQIndexReader::metadata_mut`]
+/// to borrow multiple fields together or take ownership of one field.
+#[derive(Clone)]
+pub struct IVFPQMetadata {
     pub opq: Option<OPQMatrix>,
     pub quantizer_centroids: Vec<f32>,
     pub pq: ProductQuantizer,
@@ -563,12 +576,50 @@ pub struct IVFPQIndexReader<R: SeekRead> {
     pub list_counts: Vec<i32>,
     pub list_id_bytes_lens: Vec<i32>,
     pub precomputed_table: Vec<f32>,
-    host_table: Option<crate::memory::SharedBuffer<f32>>,
-    pub transposed_codes: bool,
-    /// Whether heavy data (centroids, codebooks, offset table) has been loaded
-    loaded: bool,
-    /// Whether file has OPQ rotation matrix
-    has_opq: bool,
+}
+
+impl<R: SeekRead> std::ops::Deref for IVFPQIndexReader<R> {
+    type Target = IVFPQMetadata;
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
+}
+
+impl<R: SeekRead> std::ops::DerefMut for IVFPQIndexReader<R> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.metadata_mut()
+    }
+}
+
+impl<R: SeekRead> IVFPQIndexReader<R> {
+    /// Borrow the metadata once to access disjoint fields together, e.g.
+    /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
+    /// The first mutation while searchers share this metadata clones it.
+    pub fn metadata_mut(&mut self) -> &mut IVFPQMetadata {
+        std::sync::Arc::make_mut(&mut self.metadata)
+    }
+
+    pub(crate) fn fork_for_search(&self) -> io::Result<Option<Self>> {
+        let Some(reader) = self.reader.try_clone_reader()? else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            reader,
+            d: self.d,
+            nlist: self.nlist,
+            m: self.m,
+            ksub: self.ksub,
+            dsub: self.dsub,
+            metric: self.metric,
+            by_residual: self.by_residual,
+            total_vectors: self.total_vectors,
+            metadata: self.metadata.clone(),
+            transposed_codes: self.transposed_codes,
+            host_table: self.host_table.clone(),
+            loaded: self.loaded,
+            has_opq: self.has_opq,
+        }))
+    }
 }
 
 impl<R: SeekRead> IVFPQIndexReader<R> {
@@ -681,13 +732,15 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             metric,
             by_residual,
             total_vectors,
-            opq: None,
-            quantizer_centroids: Vec::new(),
-            pq: ProductQuantizer::try_with_nbits(d, m, ksub.trailing_zeros() as usize)?,
-            list_offsets: Vec::new(),
-            list_counts: Vec::new(),
-            list_id_bytes_lens: Vec::new(),
-            precomputed_table: Vec::new(),
+            metadata: std::sync::Arc::new(IVFPQMetadata {
+                opq: None,
+                quantizer_centroids: Vec::new(),
+                pq: ProductQuantizer::try_with_nbits(d, m, ksub.trailing_zeros() as usize)?,
+                list_offsets: Vec::new(),
+                list_counts: Vec::new(),
+                list_id_bytes_lens: Vec::new(),
+                precomputed_table: Vec::new(),
+            }),
             host_table: None,
             transposed_codes,
             loaded: false,

@@ -640,57 +640,98 @@ struct MemoryAllocatorContext {
 };
 } // namespace detail
 
+// Retains the input callbacks and native shared data, including after Reader
+// eviction. Calls can run concurrently; query scratch and result buffers belong
+// to each call.
+class SharedSearcher {
+ public:
+    SharedSearcher(const SharedSearcher&) = delete;
+    SharedSearcher& operator=(const SharedSearcher&) = delete;
+    SearchResult search(const float* query, SearchParams params, const uint8_t* filter = nullptr,
+                        size_t filter_len = 0) const {
+        if (detail::NativeCallbackScope::active_for(input_.get())) {
+            throw Error("reentrant shared search from an input callback is not allowed");
+        }
+        SearchResult result;
+        result.ids.resize(params.top_k);
+        result.distances.resize(params.top_k);
+        auto raw_params = params.to_ffi_ex();
+        check(paimon_vindex_shared_searcher_search_ex(handle_.get(), query, &raw_params, filter,
+                                                      filter_len, result.ids.data(),
+                                                      result.distances.data(), params.top_k));
+        return result;
+    }
+
+ private:
+    friend class Reader;
+    using Handle = std::unique_ptr<PaimonVindexSharedSearcherHandle,
+                                   decltype(&paimon_vindex_shared_searcher_free)>;
+    SharedSearcher(Handle handle, std::shared_ptr<InputFile> input)
+        : input_(std::move(input)), handle_(std::move(handle)) {}
+    // Destroy the native handle before releasing the callback context.
+    std::shared_ptr<InputFile> input_;
+    Handle handle_;
+};
+
 class Reader {
+    // Native operations pin both the handle and its callback target. Releasing
+    // a wrapper from an input callback must never acquire the operation lock.
+    struct State {
+        detail::NativeHandleMutex mutex;
+        std::shared_ptr<InputFile> input;
+        PaimonVindexReaderHandle* handle = nullptr;
+
+        ~State() noexcept {
+            if (handle) paimon_vindex_reader_free(handle);
+        }
+    };
+
+    struct Operation {
+        std::shared_ptr<State> state;
+        std::lock_guard<detail::NativeHandleMutex> lock;
+        explicit Operation(std::shared_ptr<State> owner)
+                : state(std::move(owner)), lock(state->mutex) {}
+    };
+
+    Operation acquire() const {
+        auto state = std::atomic_load(&state_);
+        if (!state) throw Error("vector index reader is closed");
+        return Operation(std::move(state));
+    }
+
+    std::shared_ptr<State> state_;
+
 public:
     explicit Reader(InputFile input)
-        : Reader(
-              std::move(input),
-              static_cast<size_t>(4ULL * 1024 * 1024 * 1024)) {}
+        : Reader(std::move(input), static_cast<size_t>(4ULL * 1024 * 1024 * 1024)) {}
 
     Reader(InputFile input, size_t memory_budget_bytes)
-        : input_(std::make_shared<InputFile>(std::move(input))) {
-        native_handle_mutex_.set_callback_context(input_.get());
+        : state_(std::make_shared<State>()) {
+        state_->input = std::make_shared<InputFile>(std::move(input));
+        state_->mutex.set_callback_context(state_->input.get());
         PaimonVindexInputFile raw;
-        raw.ctx = input_.get();
+        raw.ctx = state_->input.get();
         raw.read_ranges_fn = detail::input_read_ranges;
-        raw.estimated_random_read_latency_nanos =
-                input_->estimated_random_read_latency_nanos;
-        raw.preferred_window_bytes = input_->preferred_window_bytes;
-        raw.max_ranges_per_read = input_->max_ranges_per_read;
+        raw.estimated_random_read_latency_nanos = state_->input->estimated_random_read_latency_nanos;
+        raw.preferred_window_bytes = state_->input->preferred_window_bytes;
+        raw.max_ranges_per_read = state_->input->max_ranges_per_read;
         PaimonVindexReaderOptions options;
         options.memory_budget_bytes = memory_budget_bytes;
-        handle_ = paimon_vindex_reader_open_with_options(raw, options);
-        if (!handle_) throw Error(detail::native_error_message("failed to open vector index reader"));
+        state_->handle = paimon_vindex_reader_open_with_options(raw, options);
+        if (!state_->handle) throw Error(detail::native_error_message("failed to open vector index reader"));
     }
 
     Reader(const Reader&) = delete;
     Reader& operator=(const Reader&) = delete;
 
-    Reader(Reader&& other) {
-        std::lock_guard<detail::NativeHandleMutex> lock(other.native_handle_mutex_);
-        handle_ = other.handle_;
-        input_ = std::move(other.input_);
-        native_handle_mutex_.set_callback_context(input_.get());
-        other.native_handle_mutex_.set_callback_context(nullptr);
-        other.handle_ = nullptr;
-    }
+    Reader(Reader&& other) noexcept
+        : state_(std::atomic_exchange(&other.state_, std::shared_ptr<State>{})) {}
 
-    Reader& operator=(Reader&& other) {
+    Reader& operator=(Reader&& other) noexcept {
         if (this != &other) {
-            std::scoped_lock lock(native_handle_mutex_, other.native_handle_mutex_);
-            if (handle_) paimon_vindex_reader_free(handle_);
-            handle_ = other.handle_;
-            input_ = std::move(other.input_);
-            native_handle_mutex_.set_callback_context(input_.get());
-            other.native_handle_mutex_.set_callback_context(nullptr);
-            other.handle_ = nullptr;
+            std::atomic_store(&state_, std::atomic_exchange(&other.state_, std::shared_ptr<State>{}));
         }
         return *this;
-    }
-
-    ~Reader() {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
-        if (handle_) paimon_vindex_reader_free(handle_);
     }
 
     // Install before first search. Callbacks must be thread-safe; free must not
@@ -698,22 +739,21 @@ public:
     void set_memory_allocator(std::function<void*(size_t, size_t)> allocate,
                               std::function<void(void*, size_t, size_t)> free) {
         if (!allocate || !free) throw Error("memory allocator callbacks are required");
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
-        require_open();
+        auto op = acquire();
         using Context = detail::MemoryAllocatorContext;
         std::unique_ptr<Context, decltype(&Context::release)> ctx(new Context, &Context::release);
-        ctx->reader_context = input_.get();
+        ctx->reader_context = op.state->input.get();
         ctx->allocate = std::move(allocate);
         ctx->free = std::move(free);
         PaimonVindexMemoryAllocator raw{ctx.get(), &Context::allocate_buffer,
                                        &Context::free_buffer, &Context::retain, &Context::release};
-        check(paimon_vindex_reader_set_memory_allocator(handle_, raw));
+        check(paimon_vindex_reader_set_memory_allocator(op.state->handle, raw));
     }
 
     Metadata metadata() const {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         PaimonVindexMetadata raw;
-        check(paimon_vindex_reader_metadata(require_open(), &raw));
+        check(paimon_vindex_reader_metadata(op.state->handle, &raw));
         Metadata result;
         result.index_type = raw.index_type;
         result.dimension = raw.dimension;
@@ -730,45 +770,45 @@ public:
     }
 
     void optimize_for_search() {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
-        check(paimon_vindex_reader_optimize_for_search(require_open()));
+        auto op = acquire();
+        check(paimon_vindex_reader_optimize_for_search(op.state->handle));
     }
 
     // Retain all IVF posting lists when they fit. False leaves streaming available.
     bool preload() {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         int loaded = 0;
-        check(paimon_vindex_reader_preload(require_open(), &loaded));
+        check(paimon_vindex_reader_preload(op.state->handle, &loaded));
         return loaded != 0;
     }
 
     void warmup_queries(
             const float* queries, size_t query_count, size_t l_search = 0) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         check(paimon_vindex_reader_warmup_queries(
-            require_open(), queries, query_count, l_search));
+            op.state->handle, queries, query_count, l_search));
     }
 
     size_t calibrate_search_width(
             const float* queries, size_t query_count, size_t top_k = 10) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         size_t l_search = 0;
         check(paimon_vindex_reader_calibrate_search_width(
-            require_open(), queries, query_count, top_k, &l_search));
+            op.state->handle, queries, query_count, top_k, &l_search));
         return l_search;
     }
 
     SearchStats search_stats() const {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         SearchStats stats{};
-        check(paimon_vindex_reader_search_stats(require_open(), &stats, sizeof(stats)));
+        check(paimon_vindex_reader_search_stats(op.state->handle, &stats, sizeof(stats)));
         return stats;
     }
 
     ReadPlan read_plan() const {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         PaimonVindexReadPlan raw;
-        check(paimon_vindex_reader_read_plan(require_open(), &raw));
+        check(paimon_vindex_reader_read_plan(op.state->handle, &raw));
         ReadPlan result;
         result.random_read_latency_nanos = raw.random_read_latency_nanos;
         result.window_bytes = raw.window_bytes;
@@ -783,9 +823,9 @@ public:
     }
 
     bool supports_range_search() const {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         int supported = 0;
-        check(paimon_vindex_reader_supports_range_search(require_open(), &supported));
+        check(paimon_vindex_reader_supports_range_search(op.state->handle, &supported));
         return supported != 0;
     }
 
@@ -796,16 +836,16 @@ public:
             RangeSearchParams params, size_t batch_size,
             const std::function<void(size_t, const int64_t*, const float*, size_t)>& consumer,
             const uint8_t* filter = nullptr, size_t filter_len = 0) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         if (!consumer) throw Error("range consumer is empty");
         auto native_params = params.to_ffi();
         struct Context {
             const std::function<void(size_t, const int64_t*, const float*, size_t)>& consumer;
             const void* reader_context;
             std::exception_ptr exception;
-        } context{consumer, input_.get(), nullptr};
+        } context{consumer, op.state->input.get(), nullptr};
         int status = paimon_vindex_reader_range_search_batch_consume(
-            require_open(), queries, queries_len, query_count, &native_params, batch_size,
+            op.state->handle, queries, queries_len, query_count, &native_params, batch_size,
             filter, filter_len,
             [](void* opaque, size_t query, const int64_t* labels, const float* distances, size_t count) -> int {
                 auto& state = *static_cast<Context*>(opaque);
@@ -819,11 +859,11 @@ public:
 
     RangeSearchResult range_search(
             const float* query, size_t query_len, RangeSearchParams params) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         auto native_params = params.to_ffi();
         PaimonVindexRangeSearchResult* raw = nullptr;
         int status = paimon_vindex_reader_range_search(
-            require_open(), query, query_len, &native_params, &raw);
+            op.state->handle, query, query_len, &native_params, &raw);
         return detail::copy_range_result(raw, status,
             params.search_width == PAIMON_VINDEX_SEARCH_WIDTH_DISKANN_L_SEARCH);
     }
@@ -835,11 +875,11 @@ public:
     RangeSearchResult range_search_with_roaring_filter(
             const float* query, size_t query_len, RangeSearchParams params,
             const uint8_t* filter, size_t filter_len) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         auto native_params = params.to_ffi();
         PaimonVindexRangeSearchResult* raw = nullptr;
         int status = paimon_vindex_reader_range_search_with_roaring_filter(
-            require_open(), query, query_len, &native_params, filter, filter_len, &raw);
+            op.state->handle, query, query_len, &native_params, filter, filter_len, &raw);
         return detail::copy_range_result(raw, status,
             params.search_width == PAIMON_VINDEX_SEARCH_WIDTH_DISKANN_L_SEARCH);
     }
@@ -852,11 +892,11 @@ public:
 
     RangeSearchResult range_search_batch(
             const float* queries, size_t queries_len, size_t query_count, RangeSearchParams params) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         auto native_params = params.to_ffi();
         PaimonVindexRangeSearchResult* raw = nullptr;
         int status = paimon_vindex_reader_range_search_batch(
-            require_open(), queries, queries_len, query_count, &native_params, &raw);
+            op.state->handle, queries, queries_len, query_count, &native_params, &raw);
         return detail::copy_range_result(raw, status,
             params.search_width == PAIMON_VINDEX_SEARCH_WIDTH_DISKANN_L_SEARCH);
     }
@@ -869,11 +909,11 @@ public:
     RangeSearchResult range_search_batch_with_roaring_filter(
             const float* queries, size_t queries_len, size_t query_count, RangeSearchParams params,
             const uint8_t* filter, size_t filter_len) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         auto native_params = params.to_ffi();
         PaimonVindexRangeSearchResult* raw = nullptr;
         int status = paimon_vindex_reader_range_search_batch_with_roaring_filter(
-            require_open(), queries, queries_len, query_count, &native_params, filter, filter_len, &raw);
+            op.state->handle, queries, queries_len, query_count, &native_params, filter, filter_len, &raw);
         return detail::copy_range_result(raw, status,
             params.search_width == PAIMON_VINDEX_SEARCH_WIDTH_DISKANN_L_SEARCH);
     }
@@ -885,14 +925,25 @@ public:
             queries.data(), queries.size(), query_count, params, filter, filter_len);
     }
 
+    // Initialization remains exclusive. The returned handle is independent of
+    // this mutable reader. The input must support concurrent positional reads.
+    std::shared_ptr<SharedSearcher> shared_searcher() {
+        auto op = acquire();
+        PaimonVindexSharedSearcherHandle* raw = nullptr;
+        check(paimon_vindex_reader_shared_searcher(op.state->handle, &raw));
+        if (!raw) return nullptr;
+        SharedSearcher::Handle owner(raw, &paimon_vindex_shared_searcher_free);
+        return std::shared_ptr<SharedSearcher>(new SharedSearcher(std::move(owner), op.state->input));
+    }
+
     SearchResult search(const float* query, SearchParams params) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         SearchResult result;
         result.ids.resize(params.top_k);
         result.distances.resize(params.top_k);
         auto raw_params = params.to_ffi_ex();
         check(paimon_vindex_reader_search_ex(
-            require_open(),
+            op.state->handle,
             query,
             &raw_params,
             result.ids.data(),
@@ -906,13 +957,13 @@ public:
         SearchParams params,
         const uint8_t* filter,
             size_t filter_len) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         SearchResult result;
         result.ids.resize(params.top_k);
         result.distances.resize(params.top_k);
         auto raw_params = params.to_ffi_ex();
         check(paimon_vindex_reader_search_with_roaring_filter_ex(
-            require_open(),
+            op.state->handle,
             query,
             &raw_params,
             filter,
@@ -927,14 +978,14 @@ public:
         const float* queries,
             size_t query_count,
             SearchParams params) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         const size_t result_len = query_count * params.top_k;
         SearchResult result;
         result.ids.resize(result_len);
         result.distances.resize(result_len);
         auto raw_params = params.to_ffi_ex();
         check(paimon_vindex_reader_search_batch_ex(
-            require_open(),
+            op.state->handle,
             queries,
             query_count,
             &raw_params,
@@ -950,14 +1001,14 @@ public:
         SearchParams params,
             const uint8_t* filter,
             size_t filter_len) {
-        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        auto op = acquire();
         const size_t result_len = query_count * params.top_k;
         SearchResult result;
         result.ids.resize(result_len);
         result.distances.resize(result_len);
         auto raw_params = params.to_ffi_ex();
         check(paimon_vindex_reader_search_batch_with_roaring_filter_ex(
-            require_open(),
+            op.state->handle,
             queries,
             query_count,
             &raw_params,
@@ -968,16 +1019,6 @@ public:
             result_len));
         return result;
     }
-
-private:
-    PaimonVindexReaderHandle* require_open() const {
-        if (!handle_) throw Error("vector index reader is closed");
-        return handle_;
-    }
-
-    mutable detail::NativeHandleMutex native_handle_mutex_;
-    PaimonVindexReaderHandle* handle_ = nullptr;
-    std::shared_ptr<InputFile> input_;
 };
 
 } // namespace paimon::vindex
