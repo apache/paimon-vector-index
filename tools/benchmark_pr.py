@@ -63,6 +63,7 @@ CASE_FIELDS = (
     "diskann_raw_vector_encoding", "l_search", "steady_min_ms",
 )
 METRICS = (
+    ("sequential_recall_at_k", "Single Recall@10", "recall"),
     ("recall_at_10", "Batch Recall@10", "recall"),
     ("steady_sequential_qps", "Warm sequential QPS", "higher"),
     ("steady_batch_qps", "Warm batch QPS", "higher"),
@@ -123,10 +124,12 @@ def read_sample(path, index):
     for field in CASE_FIELDS:
         if not row.get(field):
             raise ValueError(f"{path}: missing workload field {field}")
-    for field, _, _ in METRICS:
-        numeric_field(row, field, path)
-    if not 0 <= float(row["recall_at_10"]) <= 1 or numeric_field(row, "nq", path, integer=True) <= 0:
-        raise ValueError(f"{path}: invalid recall or query count")
+    for field, _, direction in METRICS:
+        value = numeric_field(row, field, path)
+        if direction == "recall" and value > 1:
+            raise ValueError(f"{path}: invalid {field}={value}")
+    if numeric_field(row, "nq", path, integer=True) <= 0:
+        raise ValueError(f"{path}: invalid query count")
     if float(row["steady_sequential_qps"]) <= 0 or float(row["steady_batch_qps"]) <= 0:
         raise ValueError(f"{path}: throughput must be positive")
     minimum = numeric_field(row, "steady_min_ms", path, integer=True)
@@ -199,8 +202,8 @@ def query_alert_level(entry):
 
 
 def render_report(metadata, results):
-    focus = (("recall_at_10", "Recall"), ("steady_sequential_qps", "single QPS"),
-             ("steady_batch_qps", "batch QPS"))
+    focus = (("sequential_recall_at_k", "single recall"), ("recall_at_10", "batch recall"),
+             ("steady_sequential_qps", "single QPS"), ("steady_batch_qps", "batch QPS"))
     levels = {index: max(query_alert_level(metrics[field]) for field, _ in focus)
               for index, metrics in results.items()}
     flagged = sum(level > 0 for level in levels.values())
@@ -210,15 +213,17 @@ def render_report(metadata, results):
     lines = ["## Vector index benchmark", "", f"**{icon} {headline}**", ""]
     if metadata.get("calibration"):
         lines += ["A/A calibration — identical core code; deltas show measurement variation.", ""]
-    lines += ["| Index | Recall@10 (Δ) | Single QPS Δ | Batch QPS Δ | Status |",
-              "|---|---:|---:|---:|---|"]
+    lines += ["| Index | Single Recall@10 (Δ) | Batch Recall@10 (Δ) | Single QPS Δ | Batch QPS Δ | Status |",
+              "|---|---:|---:|---:|---:|---|"]
     for index, metrics in results.items():
-        recall = metrics["recall_at_10"]
+        single = metrics["sequential_recall_at_k"]
+        batch = metrics["recall_at_10"]
         reasons = [label for field, label in focus if query_alert_level(metrics[field])]
         status = ("🟢 OK" if not reasons else
                   f"{('🟢', '🟡', '🔴')[levels[index]]} {', '.join(reasons)}")
         lines.append(
-            f"| {index} | {recall['candidate']['median'] * 100:.2f}% ({recall['delta']}) | "
+            f"| {index} | {single['candidate']['median'] * 100:.2f}% ({single['delta']}) | "
+            f"{batch['candidate']['median'] * 100:.2f}% ({batch['delta']}) | "
             f"{metrics['steady_sequential_qps']['delta']} | "
             f"{metrics['steady_batch_qps']['delta']} | {status} |"
         )

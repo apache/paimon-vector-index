@@ -62,7 +62,7 @@ The `PR benchmark` workflow compares the exact PR base SHA with GitHub's PR merg
 commit on the same Ubuntu runner. It runs when the core, Cargo configuration, or
 benchmark tooling changes. The result is
 published in the Actions summary and posted as one updated bot comment, including
-for external fork PRs. The comment opens with a five-row Recall/QPS table and
+for external fork PRs. The comment opens with a Recall/QPS table and
 colored status markers. QPS drops greater than 10%/20% or recall drops greater
 than 1/3 percentage points are yellow/red; these are advisory, not CI gates.
 One collapsed table adds absolute QPS, P95, build time, process RSS and index size.
@@ -88,10 +88,10 @@ shared driver before results can be compared.
 
 The initial workload is deliberately small: 10,000 synthetic 64D vectors, 4,096
 training vectors, 2,048 queries, top-10, seed 42, and two Rayon threads. It covers
-IVF-FLAT, IVF-SQ, IVF-PQ, IVF-RQ and DiskANN on local warm page cache. First-pass
-Recall and I/O preserve the original benchmark semantics: sequential queries
-follow reader optimization and one first query; batch uses a separate optimized
-reader. After those complete passes warm each reader, the timing phase repeats
+IVF-FLAT with L2 and cosine, plus IVF-SQ, IVF-PQ, IVF-RQ and DiskANN with L2 on
+local warm page cache. Sequential queries follow reader optimization and one
+first query. Batch search uses a separate optimized reader.
+After those complete passes warm each reader, the timing phase repeats
 full sequential and batch sweeps for at least one second each. The PR report's
 QPS uses the full warm timing phase. P95 uses only its first complete sequential
 sweep, bounding latency storage to one sample per query. First-pass metrics
@@ -99,11 +99,12 @@ remain in the CSV.
 Warm timing is enabled by `ANN_STEADY_MIN_MS=1000` and is local-storage only.
 Its elapsed times and query counts are included in the CSV for verification.
 
-This does not measure cold storage or real object-store performance. Recall is
-currently measured on the first batch results. RSS is the process lifetime peak
-up to build completion, including dataset and ground-truth allocations, not
-index-only or search peak memory. Ground-truth IDs are copied from the retained
-top-k slice to avoid retaining an N-vector allocation per query.
+The report measures warm local storage performance. It checks single-query and
+batch recall independently after each first pass. The CSV keeps batch recall in
+`recall_at_10` and appends `sequential_recall_at_k` for single queries. Both
+use the configured K. RSS is the process lifetime peak up to build completion,
+including dataset and ground-truth allocations. Ground-truth IDs are copied
+from the retained top-k slice to avoid retaining an N-vector allocation per query.
 
 The report shows medians, with relative QPS changes and recall changes in
 percentage points. Sample ranges are kept in the JSON artifact. A recall

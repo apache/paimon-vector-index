@@ -206,8 +206,19 @@ pub struct IVFFlatIndexReader<R: SeekRead> {
 
 struct FlatListData {
     list_id: usize,
+    key: FlatListKey,
     ids: Vec<i64>,
     payload: AlignedFlatPayload,
+}
+
+// Keep the metadata snapshot with the decoded list. Empty cache slots only
+// need space for the list handle and its optional norms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FlatListKey {
+    offset: i64,
+    count: i32,
+    id_bytes_len: i32,
+    d: usize,
 }
 
 impl FlatListData {
@@ -229,6 +240,7 @@ struct AlignedFlatPayload {
     payload_len: usize,
     vector_start: usize,
     vector_len: usize,
+    #[cfg(target_endian = "big")]
     decoded_vectors: Option<Vec<f32>>,
 }
 
@@ -261,6 +273,7 @@ impl AlignedFlatPayload {
             payload_len,
             vector_start,
             vector_len,
+            #[cfg(target_endian = "big")]
             decoded_vectors: None,
         })
     }
@@ -272,6 +285,7 @@ impl AlignedFlatPayload {
             payload_len: 0,
             vector_start: 0,
             vector_len: 0,
+            #[cfg(target_endian = "big")]
             decoded_vectors: None,
         }
     }
@@ -305,6 +319,7 @@ impl AlignedFlatPayload {
     }
 
     fn vectors(&self) -> &[f32] {
+        #[cfg(target_endian = "big")]
         if let Some(decoded) = &self.decoded_vectors {
             return decoded;
         }
@@ -330,9 +345,7 @@ impl AlignedFlatPayload {
 struct FlatListRead {
     input_index: usize,
     list_id: usize,
-    count: usize,
-    id_bytes_len: usize,
-    offset: u64,
+    key: FlatListKey,
 }
 
 pub(crate) fn flat_metadata_bytes(d: usize, nlist: usize) -> io::Result<usize> {
@@ -520,6 +533,15 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
         Ok((list.ids, vectors))
     }
 
+    fn list_key(&self, list_id: usize) -> FlatListKey {
+        FlatListKey {
+            offset: self.list_offsets[list_id],
+            count: self.list_counts[list_id],
+            id_bytes_len: self.list_id_bytes_lens[list_id],
+            d: self.d,
+        }
+    }
+
     fn read_inverted_lists(&mut self, list_ids: &[usize]) -> io::Result<Vec<FlatListData>> {
         self.ensure_loaded()?;
         if !self.delta_ids {
@@ -530,6 +552,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
         }
         let mut results = (0..list_ids.len()).map(|_| None).collect::<Vec<_>>();
         let mut metas = Vec::new();
+        let mut offsets = Vec::new();
         let mut payloads = Vec::new();
         for (input_index, &list_id) in list_ids.iter().enumerate() {
             if list_id >= self.nlist {
@@ -538,18 +561,20 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                     format!("list_id {} out of range (nlist={})", list_id, self.nlist),
                 ));
             }
-            let count = self.list_counts[list_id] as usize;
+            let key = self.list_key(list_id);
+            let count = key.count as usize;
             if count == 0 {
                 results[input_index] = Some(FlatListData {
                     list_id,
+                    key,
                     ids: Vec::new(),
                     payload: AlignedFlatPayload::empty(),
                 });
                 continue;
             }
-            let offset = checked_list_offset(self.list_offsets[list_id], list_id)?;
-            let vector_bytes = checked_list_bytes(count, self.d * 4)?;
-            let id_bytes_len = self.list_id_bytes_lens[list_id] as usize;
+            offsets.push(checked_list_offset(key.offset, list_id)?);
+            let vector_bytes = checked_list_bytes(count, key.d * 4)?;
+            let id_bytes_len = key.id_bytes_len as usize;
             let payload_len = 12usize
                 .checked_add(id_bytes_len)
                 .and_then(|len| len.checked_add(vector_bytes))
@@ -559,9 +584,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             metas.push(FlatListRead {
                 input_index,
                 list_id,
-                count,
-                id_bytes_len,
-                offset,
+                key,
             });
             payloads.push(AlignedFlatPayload::new(
                 payload_len,
@@ -570,7 +593,6 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             )?);
         }
         if !metas.is_empty() {
-            let offsets = metas.iter().map(|meta| meta.offset).collect::<Vec<_>>();
             let mut buffers = payloads
                 .iter_mut()
                 .map(AlignedFlatPayload::read_buf_mut)
@@ -581,7 +603,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 let bytes = payload.read_bytes();
                 let base_id = i64::from_le_bytes(bytes[0..8].try_into().unwrap());
                 let encoded_len = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
-                if encoded_len < 0 || encoded_len as usize != meta.id_bytes_len {
+                if encoded_len < 0 || encoded_len != meta.key.id_bytes_len {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "IVF-FLAT id_bytes_len mismatch",
@@ -589,12 +611,13 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 }
                 let ids = decode_delta_varint_ids(
                     base_id,
-                    &bytes[12..12 + meta.id_bytes_len],
-                    meta.count,
+                    &bytes[12..12 + encoded_len as usize],
+                    meta.key.count as usize,
                 )?;
                 payload.prepare_vectors()?;
                 results[meta.input_index] = Some(FlatListData {
                     list_id: meta.list_id,
+                    key: meta.key,
                     ids,
                     payload,
                 });
@@ -632,13 +655,10 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                     "IVF-FLAT list ID out of range",
                 ));
             }
+            let key = self.list_key(list_id);
             let cache = self.list_cache.as_mut().unwrap();
             if let Some(entry) = &cache.entries[list_id] {
-                if entry.offset == self.list_offsets[list_id]
-                    && entry.count == self.list_counts[list_id]
-                    && entry.id_bytes_len == self.list_id_bytes_lens[list_id]
-                    && entry.d == self.d
-                {
+                if entry.list.key == key {
                     self.reader
                         .observation
                         .update(|stats| stats.cache_hits = stats.cache_hits.saturating_add(1));
@@ -659,16 +679,9 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let missing_ids = misses.iter().map(|&(_, id)| id).collect::<Vec<_>>();
             let loaded = self.read_inverted_lists(&missing_ids)?;
             reads = loaded.iter().filter(|list| !list.ids.is_empty()).count();
-            for ((position, list_id), list) in misses.into_iter().zip(loaded) {
+            for ((position, _), list) in misses.into_iter().zip(loaded) {
                 let list = Arc::new(list);
-                self.list_cache.as_mut().unwrap().insert(CachedFlatList {
-                    offset: self.list_offsets[list_id],
-                    count: self.list_counts[list_id],
-                    id_bytes_len: self.list_id_bytes_lens[list_id],
-                    d: self.d,
-                    list: Arc::clone(&list),
-                    cosine_norms: None,
-                });
+                self.list_cache.as_mut().unwrap().insert(&list);
                 results[position] = Some(list);
             }
         }
@@ -839,7 +852,11 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 .as_mut()
                 .filter(|_| self.metric == MetricType::Cosine)
                 .map(|cache| {
-                    cache.prepare_cosine_norms(&lists, self.d);
+                    // Filtered scans can use existing norms, but computing new
+                    // ones would read every vector before applying the filter.
+                    if filter.is_none() {
+                        cache.prepare_cosine_norms(&lists);
+                    }
                     &*cache
                 });
             let norms = |list: &FlatListData| {
@@ -1466,25 +1483,25 @@ fn seed_flat_heaps(
 }
 
 struct CachedFlatList {
-    offset: i64,
-    count: i32,
-    id_bytes_len: i32,
-    d: usize,
     list: Arc<FlatListData>,
     cosine_norms: Option<Box<[f32]>>,
 }
 
 impl FlatListData {
     fn retained_bytes(&self) -> usize {
+        #[cfg(target_endian = "little")]
+        let decoded_bytes = 0;
+        #[cfg(target_endian = "big")]
+        let decoded_bytes = self
+            .payload
+            .decoded_vectors
+            .as_ref()
+            .map_or(0, |values| values.capacity() * size_of::<f32>());
         size_of::<FlatListData>()
             + 2 * size_of::<usize>()
             + self.ids.capacity() * size_of::<i64>()
             + self.payload.storage.capacity() * size_of::<f32>()
-            + self
-                .payload
-                .decoded_vectors
-                .as_ref()
-                .map_or(0, |values| values.capacity() * size_of::<f32>())
+            + decoded_bytes
     }
 }
 
@@ -1532,7 +1549,7 @@ impl FlatListCache {
         }
     }
 
-    fn prepare_cosine_norms(&mut self, lists: &[Arc<FlatListData>], d: usize) {
+    fn prepare_cosine_norms(&mut self, lists: &[Arc<FlatListData>]) {
         for list in lists {
             let Some(entry) = &mut self.entries[list.list_id] else {
                 continue;
@@ -1544,7 +1561,7 @@ impl FlatListCache {
             {
                 entry.cosine_norms = Some(
                     list.vectors()
-                        .chunks_exact(d)
+                        .chunks_exact(list.key.d)
                         .map(|vector| fvec_norm_l2sqr(vector).sqrt())
                         .collect(),
                 );
@@ -1554,9 +1571,9 @@ impl FlatListCache {
         }
     }
 
-    fn insert(&mut self, entry: CachedFlatList) {
-        let bytes = entry.list.retained_bytes();
-        let list_id = entry.list.list_id;
+    fn insert(&mut self, list: &Arc<FlatListData>) {
+        let bytes = list.retained_bytes();
+        let list_id = list.list_id;
         if bytes > self.capacity_bytes || self.entries[list_id].is_some() {
             return;
         }
@@ -1582,7 +1599,10 @@ impl FlatListCache {
         }
         self.retained_bytes += bytes;
         self.order.push_back(list_id);
-        self.entries[list_id] = Some(entry);
+        self.entries[list_id] = Some(CachedFlatList {
+            list: Arc::clone(list),
+            cosine_norms: None,
+        });
     }
 }
 
@@ -2745,6 +2765,122 @@ mod tests {
             reader.search(query, 10, 4).unwrap(),
             uncached.search(query, 10, 4).unwrap()
         );
+    }
+
+    #[test]
+    fn flat_cache_preserves_hot_probes_with_a_small_reader_budget() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+
+        // Leave room for eight decoded lists after the centroids, offset table
+        // and FIFO slots. Most of the 1024 slots will never be probed.
+        let mut index = balanced_flat_index(32, 1024, 64);
+        let query = &index.vectors[0][..32];
+        let params = VectorSearchParams::new(10, 8);
+        let budget = if cfg!(target_endian = "big") {
+            (256 << 10) + 8 * 64 * 32 * size_of::<f32>()
+        } else {
+            256 << 10
+        };
+        for metric in [MetricType::L2, MetricType::InnerProduct, MetricType::Cosine] {
+            index.metric = metric;
+            let bytes = serialized_flat_index(&index);
+            for batch in [false, true] {
+                let mut reader = VectorIndexReader::open_with_options(
+                    Cursor::new(bytes.as_slice()),
+                    VectorIndexReaderOptions::new(budget),
+                )
+                .unwrap();
+                let mut search = || {
+                    let result = if batch {
+                        reader.search_batch(query, 1, params)
+                    } else {
+                        reader.search(query, params)
+                    };
+                    (result.unwrap(), reader.search_stats())
+                };
+                let (expected, cold) = search();
+                assert_eq!(cold.cache_misses, 8);
+                for _ in 0..2 {
+                    let (actual, warm) = search();
+                    assert_eq!(actual, expected);
+                    assert_eq!(warm.read_bytes, 0, "{metric:?} batch={batch}");
+                    assert_eq!(warm.cache_hits, 8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn filtered_cosine_only_reuses_existing_norms() {
+        let mut index = balanced_flat_index(16, 2, 37);
+        index.metric = MetricType::Cosine;
+        let bytes = serialized_flat_index(&index);
+        let mut reader = IVFFlatIndexReader::open_with_options(
+            Cursor::new(bytes.as_slice()),
+            VectorIndexReaderOptions::new(1 << 20),
+        )
+        .unwrap();
+        let q = &index.vectors[0][..16];
+        let mut uncached = IVFFlatIndexReader::open(Cursor::new(bytes.as_slice())).unwrap();
+        let filter: RoaringTreemap = [45].into_iter().collect();
+        let expected = uncached.search_with_filter(q, 2, 2, Some(&filter)).unwrap();
+        assert_eq!(expected.0, [45, -1]);
+
+        search_batch_ivfflat_reader(&mut reader, q, 1, 2, 2).unwrap();
+        assert_eq!(
+            reader.search_with_filter(q, 2, 2, Some(&filter)).unwrap(),
+            expected
+        );
+        assert_eq!(reader.list_cache.as_ref().unwrap().norm_bytes, 0);
+
+        reader.search(q, 2, 1).unwrap();
+        let warm_bytes = reader.list_cache.as_ref().unwrap().norm_bytes;
+        assert_eq!(warm_bytes, 37 * size_of::<f32>());
+        // Mix a cached norm with an eligible row from the other list.
+        let filter: RoaringTreemap = [3, 45].into_iter().collect();
+        let expected = uncached.search_with_filter(q, 2, 2, Some(&filter)).unwrap();
+        assert_eq!(
+            reader.search_with_filter(q, 2, 2, Some(&filter)).unwrap(),
+            expected
+        );
+        assert_eq!(reader.list_cache.as_ref().unwrap().norm_bytes, warm_bytes);
+    }
+
+    #[test]
+    fn cosine_norms_follow_metadata_changes_and_failed_reloads() {
+        let mut index = balanced_flat_index(16, 2, 37);
+        index.metric = MetricType::Cosine;
+        let bytes = serialized_flat_index(&index);
+        let mut cached = IVFFlatIndexReader::open_with_options(
+            Cursor::new(bytes.as_slice()),
+            VectorIndexReaderOptions::new(1 << 20),
+        )
+        .unwrap();
+        let mut uncached = IVFFlatIndexReader::open(Cursor::new(bytes.as_slice())).unwrap();
+        let query = &index.vectors[0][..16];
+        let original = cached.search(query, 5, 1).unwrap();
+        uncached.ensure_loaded().unwrap();
+        let offset = cached.list_offsets[0];
+        cached.list_offsets[0] = cached.list_offsets[1];
+        uncached.list_offsets[0] = uncached.list_offsets[1];
+        let expected = uncached.search(query, 5, 1).unwrap();
+        assert_ne!(expected.0, original.0);
+        assert_eq!(cached.search(query, 5, 1).unwrap(), expected);
+        assert_eq!(
+            cached.list_cache.as_ref().unwrap().norm_bytes,
+            37 * size_of::<f32>()
+        );
+
+        cached.list_id_bytes_lens[0] += 1;
+        assert!(cached.search(query, 5, 1).is_err());
+        let cache = cached.list_cache.as_ref().unwrap();
+        assert_eq!(cache.norm_bytes, 0);
+        assert_eq!(cache.retained_bytes, 0);
+        assert!(cache.order.is_empty());
+
+        cached.list_id_bytes_lens[0] -= 1;
+        cached.list_offsets[0] = offset;
+        assert_eq!(cached.search(query, 5, 1).unwrap(), original);
     }
 
     #[test]

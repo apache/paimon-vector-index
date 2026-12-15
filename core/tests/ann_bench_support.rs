@@ -194,6 +194,36 @@ fn cosine_benchmark_requires_explicit_selection() {
 }
 
 #[test]
+fn recall_checks_single_and_batch_results_against_the_same_filtered_truth() {
+    use ann_bench_support::recall_at_k;
+    use roaring::RoaringTreemap;
+
+    let truth = [vec![1, 2, 3], vec![3]];
+    let allowed: RoaringTreemap = [1, 2, 3].into_iter().collect();
+    let single = [vec![1, 3], vec![3, -1]];
+    let batch = [1, 2, 3, -1];
+    assert_eq!(
+        recall_at_k(single.iter().map(Vec::as_slice), &truth, 2, Some(&allowed)).unwrap(),
+        2.0 / 3.0
+    );
+    assert_eq!(
+        recall_at_k(batch.chunks(2), &truth, 2, Some(&allowed)).unwrap(),
+        1.0
+    );
+    assert_eq!(
+        recall_at_k([1, 1, 3, -1].chunks(2), &truth, 2, Some(&allowed)).unwrap(),
+        2.0 / 3.0
+    );
+    assert_eq!(
+        recall_at_k([-1, -1].chunks(2), &[vec![]], 2, None).unwrap(),
+        1.0
+    );
+    assert!(recall_at_k([1, 2, 4, -1].chunks(2), &truth, 2, Some(&allowed)).is_err());
+    assert!(recall_at_k(batch[..3].chunks(2), &truth, 2, None).is_err());
+    assert!(recall_at_k(batch[..2].chunks(2), &truth, 2, None).is_err());
+}
+
+#[test]
 fn reused_flat_index_must_match_the_benchmark_metric() {
     use ann_bench_support::validate_reused_index;
     use paimon_vindex_core::{

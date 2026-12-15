@@ -36,7 +36,7 @@ SPEC.loader.exec_module(bench)
 def row(index="IVF_FLAT"):
     values = dict.fromkeys(bench.CASE_FIELDS, "1")
     values.update({field: "100" for field, _, _ in bench.METRICS})
-    values.update(index=index, nq="10", recall_at_10="0.95",
+    values.update(index=index, nq="10", recall_at_10="0.95", sequential_recall_at_k="0.95",
                   steady_sequential_ms="100", steady_batch_ms="100",
                   steady_sequential_queries="100", steady_batch_queries="100")
     return values
@@ -48,6 +48,16 @@ def samples():
 
 
 class BenchmarkComparisonTest(unittest.TestCase):
+    def test_reports_single_query_recall_regression_even_when_batch_is_unchanged(self):
+        values = samples()
+        for value in values["IVF_FLAT_COSINE"]["candidate"]:
+            value["sequential_recall_at_k"] = "0.90"
+        metadata = dict(base_sha="base", candidate_sha="head", rustc="rustc",
+                        platform="linux", cpu="test", rounds=2)
+        report = bench.render_report(metadata, bench.summarize(values, 2))
+        self.assertIn("IVF_FLAT_COSINE | 90.00% (-5.00 pp) | 95.00% (+0.00 pp)", report)
+        self.assertIn("🔴 single recall", report)
+
     def test_medians_units_and_recall_percentage_points(self):
         values = samples()
         values["IVF_FLAT"]["base"][1]["steady_sequential_qps"] = "300"
@@ -79,6 +89,7 @@ class BenchmarkComparisonTest(unittest.TestCase):
             good = row()
             bad_values = []
             for field, value in (("steady_batch_qps", "nan"), ("build_ms", "-1"),
+                                 ("sequential_recall_at_k", "1.1"),
                                  ("recall_at_10", "1.1"), ("nq", "0"),
                                  ("steady_batch_qps", "0"), ("index", "DISKANN")):
                 bad = copy.copy(good)

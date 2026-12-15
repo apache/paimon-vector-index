@@ -19,6 +19,7 @@
 
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::index::{IndexType, VectorIndexReader};
+use roaring::RoaringTreemap;
 use std::fs::File;
 use std::io::{self, BufReader, Read};
 use std::path::Path;
@@ -227,6 +228,46 @@ pub(crate) fn parse_index_names(
         return Err("ANN_INDEXES must select at least one index".into());
     }
     Ok(selected)
+}
+
+pub(crate) fn recall_at_k<'a>(
+    actual: impl ExactSizeIterator<Item = &'a [i64]>,
+    expected: &[Vec<i64>],
+    k: usize,
+    filter: Option<&RoaringTreemap>,
+) -> io::Result<f64> {
+    if actual.len() != expected.len() {
+        return Err(io::Error::other("search result query count mismatch"));
+    }
+    let mut hits = 0usize;
+    let mut total = 0usize;
+    for (actual, expected) in actual.zip(expected) {
+        if actual.len() != k {
+            return Err(io::Error::other("search result width mismatch"));
+        }
+        if let Some(filter) = filter {
+            if actual
+                .iter()
+                .any(|&id| id >= 0 && !filter.contains(id as u64))
+            {
+                return Err(io::Error::other(
+                    "filtered search returned an ineligible row",
+                ));
+            }
+        }
+        let expected = &expected[..expected.len().min(k)];
+        total += expected.len();
+        // A repeated result ID can satisfy only one ground-truth neighbor.
+        hits += expected
+            .iter()
+            .filter(|row_id| **row_id >= 0 && actual.contains(row_id))
+            .count();
+    }
+    Ok(if total == 0 {
+        1.0
+    } else {
+        hits as f64 / total as f64
+    })
 }
 
 pub(crate) fn validate_reused_index(

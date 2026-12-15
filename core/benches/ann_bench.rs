@@ -20,8 +20,8 @@ mod ann_bench_support;
 
 use ann_bench_support::{
     add_fixed_round_latency, benchmark_metric, default_training_vector_count, inspect_i32_records,
-    inspect_public_dataset, parse_index_names, parse_storage_case_names, resolve_shape_value,
-    should_isolate_indexes, validate_reused_index,
+    inspect_public_dataset, parse_index_names, parse_storage_case_names, recall_at_k,
+    resolve_shape_value, should_isolate_indexes, validate_reused_index,
 };
 use paimon_vindex_core::diskann::{
     DiskAnnBuildDistance, DiskAnnBuildParams, DiskAnnRawVectorEncoding,
@@ -141,6 +141,7 @@ fn run_benchmark() -> Result<(), Box<dyn std::error::Error>> {
         }
         let spec = specs.pop().expect("validated one ANN index specification");
         validate_reused_index(path, spec.name, spec.config.index_type(), config.d)?;
+        let truth = ground_truth(spec.name);
         let built = BuiltIndex {
             name: spec.name,
             path: path.clone(),
@@ -152,13 +153,16 @@ fn run_benchmark() -> Result<(), Box<dyn std::error::Error>> {
             file_bytes: fs::metadata(path)?.len(),
             peak_rss_bytes: peak_resident_set_bytes()?,
         };
-        run_built_index(&config, &dataset, ground_truth(built.name), &built)?;
+        run_built_index(&config, &dataset, truth, &built)?;
         return Ok(());
     }
 
     let ids = (0..config.n as i64).collect::<Vec<_>>();
     let workspace = prepare_workspace(&config.output_dir)?;
     for spec in index_specs(&config) {
+        // The process peak reported at build completion includes ground truth.
+        // Compute it outside the build timer, once per selected metric.
+        let truth = ground_truth(spec.name);
         let built = build_index(&config, &dataset, &ids, &workspace, spec)?;
         eprintln!(
             "built {} in {} ms: train={} ms, add={} ms, write={} ms ({} bytes, peak RSS {} bytes)",
@@ -170,7 +174,7 @@ fn run_benchmark() -> Result<(), Box<dyn std::error::Error>> {
             built.file_bytes,
             built.peak_rss_bytes
         );
-        run_built_index(&config, &dataset, ground_truth(built.name), &built)?;
+        run_built_index(&config, &dataset, truth, &built)?;
         if !config.keep_indexes {
             fs::remove_file(&built.path)?;
         }
@@ -918,13 +922,14 @@ fn run_query_case(
     );
     reset_stats(&stats);
     let mut latencies = Vec::with_capacity(config.nq);
+    let mut sequential_ids = Vec::with_capacity(config.nq);
     let mut sequential_rq_stats = paimon_vindex_core::index::IVFRQSearchStats::default();
     let mut virtual_sequential_elapsed = Duration::ZERO;
     let sequential_started = Instant::now();
     for (query_index, query) in dataset.queries.chunks_exact(config.d).enumerate() {
         let rounds_before = snapshot_stats(&stats).rounds;
         let started = Instant::now();
-        benchmark_search(&mut reader, query, search, filter).map_err(|error| {
+        let (ids, _) = benchmark_search(&mut reader, query, search, filter).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!("sequential query {query_index} failed: {error}"),
@@ -945,6 +950,7 @@ fn run_query_case(
         };
         virtual_sequential_elapsed = virtual_sequential_elapsed.saturating_add(elapsed);
         latencies.push(elapsed);
+        sequential_ids.push(ids);
     }
     let sequential_elapsed = if storage.virtualize_sequential_latency {
         virtual_sequential_elapsed
@@ -952,6 +958,15 @@ fn run_query_case(
         sequential_started.elapsed()
     };
     let sequential_stats = snapshot_stats(&stats);
+    // Check the single-query path separately. Batch search has its own reader
+    // and scan kernels, so its recall cannot detect a single-query regression.
+    let sequential_recall = recall_at_k(
+        sequential_ids.iter().map(Vec::as_slice),
+        ground_truth,
+        config.k,
+        config.filter.as_ref(),
+    )?;
+    drop(sequential_ids);
 
     eprintln!(
         "running batch queries for {} storage={} l_search={}",
@@ -984,14 +999,6 @@ fn run_query_case(
         filter,
     )?;
     let batch_elapsed = batch_started.elapsed();
-    if let Some(filter) = &config.filter {
-        if result_ids
-            .iter()
-            .any(|&id| id >= 0 && !filter.contains(id as u64))
-        {
-            return Err("filtered search returned an ineligible row".into());
-        }
-    }
     let rq_stats = batch_reader.ivfrq_search_stats().unwrap_or_default();
     let batch_stats = snapshot_stats(&batch_stats);
     let rq_refine_ratio = if rq_stats.eligible_vectors == 0 {
@@ -1031,7 +1038,12 @@ fn run_query_case(
         );
     }
 
-    let recall_at_10 = recall_at_k(&result_ids, ground_truth, config.k);
+    let recall_at_10 = recall_at_k(
+        result_ids.chunks(config.k),
+        ground_truth,
+        config.k,
+        config.filter.as_ref(),
+    )?;
     let p50 = percentile(&latencies, 50);
     let p95 = percentile(&latencies, 95);
     let build_distance = match config.diskann_build_distance {
@@ -1093,7 +1105,7 @@ fn run_query_case(
         steady_batch_queries as f64 / steady_batch_elapsed.as_secs_f64()
     };
     println!(
-        "{dataset},{index},{storage},{n},{train_n},{raw_dataset_bytes},{nq},{d},{k},{nlist},{nprobe},{pq_m},{rq_bits},{build_distance},{raw_vector_encoding},{l_search},{build_ms},{train_ms},{add_ms},{write_ms},{peak_rss_bytes},{optimize_ms},{optimize_rounds},{optimize_ranges},{optimize_bytes},{file_bytes},{recall},{first_us},{p50_us},{p95_us},{sequential_qps:.2},{seq_rounds},{seq_ranges},{seq_bytes},{batch_ms},{batch_qps:.2},{batch_rounds},{batch_ranges},{batch_bytes},{rq_seq_scanned},{rq_seq_refined},{rq_seq_final},{rq_seq_seeded_lists},{rq_seq_parallel_list_tasks},{rq_scanned},{rq_eligible},{rq_refined},{rq_refine_ratio:.6},{rq_final},{rq_refined_coarse_lookups},{rq_extra_plane_lookups},{rq_fastscan_blocks},{rq_scalar_blocks},{rq_seeded_lists},{rq_parallel_list_tasks},{steady_min_ms},{steady_sequential_queries},{steady_batch_queries},{steady_sequential_ms},{steady_batch_ms},{steady_sequential_qps:.2},{steady_batch_qps:.2},{steady_sequential_p95_us:.3},{filter_density}",
+        "{dataset},{index},{storage},{n},{train_n},{raw_dataset_bytes},{nq},{d},{k},{nlist},{nprobe},{pq_m},{rq_bits},{build_distance},{raw_vector_encoding},{l_search},{build_ms},{train_ms},{add_ms},{write_ms},{peak_rss_bytes},{optimize_ms},{optimize_rounds},{optimize_ranges},{optimize_bytes},{file_bytes},{recall},{first_us},{p50_us},{p95_us},{sequential_qps:.2},{seq_rounds},{seq_ranges},{seq_bytes},{batch_ms},{batch_qps:.2},{batch_rounds},{batch_ranges},{batch_bytes},{rq_seq_scanned},{rq_seq_refined},{rq_seq_final},{rq_seq_seeded_lists},{rq_seq_parallel_list_tasks},{rq_scanned},{rq_eligible},{rq_refined},{rq_refine_ratio:.6},{rq_final},{rq_refined_coarse_lookups},{rq_extra_plane_lookups},{rq_fastscan_blocks},{rq_scalar_blocks},{rq_seeded_lists},{rq_parallel_list_tasks},{steady_min_ms},{steady_sequential_queries},{steady_batch_queries},{steady_sequential_ms},{steady_batch_ms},{steady_sequential_qps:.2},{steady_batch_qps:.2},{steady_sequential_p95_us:.3},{filter_density},{sequential_recall}",
         dataset = config.dataset_name,
         index = index.name,
         storage = storage.name,
@@ -1164,7 +1176,7 @@ struct CsvRow;
 
 impl CsvRow {
     fn header() -> &'static str {
-        "dataset,index,storage,n,train_n,raw_dataset_bytes,nq,d,k,nlist,nprobe,pq_m,rq_bits,diskann_build_distance,diskann_raw_vector_encoding,l_search,build_ms,train_ms,add_ms,write_ms,peak_rss_bytes,optimize_ms,optimize_pread_rounds,optimize_pread_ranges,optimize_pread_bytes,file_bytes,recall_at_10,first_query_us,p50_query_us,p95_query_us,sequential_qps,sequential_pread_rounds,sequential_pread_ranges,sequential_pread_bytes,batch_ms,batch_qps,batch_pread_rounds,batch_pread_ranges,batch_pread_bytes,rq_sequential_scanned_vectors,rq_sequential_refined_vectors,rq_sequential_final_distance_evaluations,rq_sequential_seeded_lists,rq_sequential_parallel_list_tasks,rq_scanned_vectors,rq_eligible_vectors,rq_refined_vectors,rq_refine_ratio,rq_final_distance_evaluations,rq_refined_coarse_byte_lookups,rq_extra_plane_byte_lookups,rq_fastscan_blocks,rq_scalar_blocks,rq_seeded_lists,rq_parallel_list_tasks,steady_min_ms,steady_sequential_queries,steady_batch_queries,steady_sequential_ms,steady_batch_ms,steady_sequential_qps,steady_batch_qps,steady_sequential_p95_us,filter_density"
+        "dataset,index,storage,n,train_n,raw_dataset_bytes,nq,d,k,nlist,nprobe,pq_m,rq_bits,diskann_build_distance,diskann_raw_vector_encoding,l_search,build_ms,train_ms,add_ms,write_ms,peak_rss_bytes,optimize_ms,optimize_pread_rounds,optimize_pread_ranges,optimize_pread_bytes,file_bytes,recall_at_10,first_query_us,p50_query_us,p95_query_us,sequential_qps,sequential_pread_rounds,sequential_pread_ranges,sequential_pread_bytes,batch_ms,batch_qps,batch_pread_rounds,batch_pread_ranges,batch_pread_bytes,rq_sequential_scanned_vectors,rq_sequential_refined_vectors,rq_sequential_final_distance_evaluations,rq_sequential_seeded_lists,rq_sequential_parallel_list_tasks,rq_scanned_vectors,rq_eligible_vectors,rq_refined_vectors,rq_refine_ratio,rq_final_distance_evaluations,rq_refined_coarse_byte_lookups,rq_extra_plane_byte_lookups,rq_fastscan_blocks,rq_scalar_blocks,rq_seeded_lists,rq_parallel_list_tasks,steady_min_ms,steady_sequential_queries,steady_batch_queries,steady_sequential_ms,steady_batch_ms,steady_sequential_qps,steady_batch_qps,steady_sequential_p95_us,filter_density,sequential_recall_at_k"
     }
 }
 
@@ -1229,24 +1241,6 @@ fn exact_ground_truth(
             distances.iter().map(|&(_, row)| row).collect()
         })
         .collect()
-}
-
-fn recall_at_k(actual: &[i64], expected: &[Vec<i64>], k: usize) -> f64 {
-    let mut hits = 0usize;
-    let mut total = 0usize;
-    for (actual, expected) in actual.chunks_exact(k).zip(expected) {
-        let expected = &expected[..expected.len().min(k)];
-        total += expected.len();
-        hits += actual
-            .iter()
-            .filter(|row_id| **row_id >= 0 && expected.contains(row_id))
-            .count();
-    }
-    if total == 0 {
-        1.0
-    } else {
-        hits as f64 / total as f64
-    }
 }
 
 fn percentile(samples: &[Duration], percentile: usize) -> Duration {
