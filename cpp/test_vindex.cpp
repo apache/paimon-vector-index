@@ -24,6 +24,7 @@
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <thread>
@@ -872,7 +873,84 @@ static void test_native_open_errors_preserve_details() {
     printf("PASS native_open_errors_preserve_details\n");
 }
 
+static void test_allocator_worker_reentry_is_rejected() {
+    using namespace paimon::vindex::detail;
+    NativeHandleMutex mutex;
+    int reader = 0;
+    mutex.set_callback_context(&reader);
+    std::lock_guard<NativeHandleMutex> operation(mutex);
+    int rejected = 0;
+    auto reenter = [&] {
+        try {
+            // A missing callback guard must fail this test without hanging the worker.
+            std::unique_lock<NativeHandleMutex> lock(mutex, std::try_to_lock);
+        } catch (const paimon::vindex::Error& error) {
+            ASSERT_TRUE(std::string(error.what()).find("reentrant native-handle operation") != std::string::npos);
+            ++rejected;
+        }
+    };
+    MemoryAllocatorContext allocator;
+    allocator.reader_context = &reader;
+    alignas(16) uint8_t storage[16];
+    allocator.allocate = [&](size_t, size_t) -> void* {
+        reenter();
+        return storage;
+    };
+    allocator.free = [&](void*, size_t, size_t) { reenter(); };
+    std::thread worker([&] {
+        auto* ptr = MemoryAllocatorContext::allocate_buffer(&allocator, sizeof(storage), 16);
+        ASSERT_TRUE(ptr == storage);
+        MemoryAllocatorContext::free_buffer(&allocator, ptr, sizeof(storage), 16);
+        ASSERT_TRUE(!NativeCallbackScope::active_for(&reader));
+    });
+    worker.join();
+    ASSERT_EQ(rejected, 2);
+    printf("PASS allocator_worker_reentry_is_rejected\n");
+}
+
+static void test_memory_allocator_lifetime_and_denial() {
+    struct State {
+        std::atomic<size_t> used{0};
+        ~State() { ASSERT_EQ(used.load(), size_t{0}); }
+    };
+    auto owner = std::make_shared<State>();
+    std::weak_ptr<State> weak = owner;
+    const auto query = query_for_center(0.0f);
+    const auto params = paimon::vindex::SearchParams(20, kRoundtripNlist);
+    paimon::vindex::SearchResult expected;
+    MemBuffer buf;
+    {
+        const auto data = roundtrip_data();
+        const auto ids = roundtrip_ids();
+        paimon::vindex::Trainer trainer({{"index.type", "ivf_flat"}, {"dimension", "8"},
+                                        {"nlist", "4"}, {"metric", "cosine"}});
+        auto training = trainer.add_training_vectors(data.data(), kRoundtripVectorCount).finish_training();
+        paimon::vindex::Writer writer(std::move(training));
+        writer.add_vectors(ids.data(), data.data(), kRoundtripVectorCount);
+        writer.write_index(make_output(buf));
+        paimon::vindex::Reader reader(make_input(buf), 1024 * 1024);
+        reader.set_memory_allocator([owner](size_t size, size_t align) -> void* {
+            void* ptr = nullptr;
+            if (posix_memalign(&ptr, align, size) != 0) return nullptr;
+            owner->used += size;
+            return ptr;
+        }, [owner](void* ptr, size_t size, size_t) { free(ptr); owner->used -= size; });
+        expected = reader.search(query.data(), params);
+        ASSERT_TRUE(owner->used > 0);
+        paimon::vindex::Reader denied(make_input(buf), 1024 * 1024);
+        denied.set_memory_allocator([](size_t, size_t) -> void* { return nullptr; },
+                                    [](void*, size_t, size_t) { ASSERT_TRUE(false); });
+        ASSERT_TRUE(denied.search(query.data(), params).ids == expected.ids);
+        owner.reset();
+        ASSERT_TRUE(!weak.expired());
+    }
+    ASSERT_TRUE(weak.expired());
+    printf("PASS memory_allocator_lifetime_and_denial\n");
+}
+
 int main() {
+    test_allocator_worker_reentry_is_rejected();
+    test_memory_allocator_lifetime_and_denial();
     test_native_open_errors_preserve_details();
     test_supported_index_roundtrips();
     test_worker_callback_reentry_is_rejected();

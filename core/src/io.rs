@@ -563,6 +563,7 @@ pub struct IVFPQIndexReader<R: SeekRead> {
     pub list_counts: Vec<i32>,
     pub list_id_bytes_lens: Vec<i32>,
     pub precomputed_table: Vec<f32>,
+    host_table: Option<crate::memory::SharedBuffer<f32>>,
     pub transposed_codes: bool,
     /// Whether heavy data (centroids, codebooks, offset table) has been loaded
     loaded: bool,
@@ -687,6 +688,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             list_counts: Vec::new(),
             list_id_bytes_lens: Vec::new(),
             precomputed_table: Vec::new(),
+            host_table: None,
             transposed_codes,
             loaded: false,
             has_opq,
@@ -843,9 +845,9 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
 
         // This is the final fallible step and updates the PQ only on success.
         // Reuse its existing chunk plan to avoid allocating a second copy.
+        let allocator = self.reader.inner.allocator.clone();
         self.pq
-            .try_set_centroids(pq_centroids)
-            .map_err(io::Error::other)?;
+            .try_set_centroids_with_allocator(pq_centroids, &allocator)?;
         self.opq = opq;
         self.quantizer_centroids = quantizer_centroids;
         self.list_offsets = list_offsets;
@@ -855,11 +857,40 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         Ok(())
     }
 
+    /// Active table for both the ordinary and host-backed storage paths.
+    pub fn precomputed_table(&self) -> &[f32] {
+        self.host_table
+            .as_deref()
+            .unwrap_or(&self.precomputed_table)
+    }
+
     pub fn optimize_for_search(&mut self) -> io::Result<()> {
         self.ensure_loaded()?;
-        if self.metric == MetricType::L2 && self.by_residual && self.precomputed_table.is_empty() {
-            self.precomputed_table =
-                compute_precomputed_table(&self.quantizer_centroids, &self.pq, self.nlist, self.d);
+        if self.metric == MetricType::L2 && self.by_residual && self.precomputed_table().is_empty()
+        {
+            let len = self
+                .nlist
+                .checked_mul(self.m)
+                .and_then(|n| n.checked_mul(self.ksub))
+                .ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "PQ table size overflow")
+                })?;
+            let fill = |table: &mut [f32]| {
+                fill_precomputed_table(table, &self.quantizer_centroids, &self.pq, self.d);
+                Ok(())
+            };
+            if self.reader.inner.allocator.is_some() {
+                self.host_table = Some(crate::memory::SharedBuffer::try_init_with(
+                    len,
+                    0.0,
+                    &self.reader.inner.allocator,
+                    fill,
+                )?);
+            } else {
+                let mut table = vec![0.0; len];
+                fill(&mut table)?;
+                self.precomputed_table = table;
+            }
         }
         Ok(())
     }
@@ -1289,18 +1320,10 @@ fn decode_delta_list_payload(
     })
 }
 
-#[allow(dead_code)]
-fn compute_precomputed_table(
-    centroids: &[f32],
-    pq: &ProductQuantizer,
-    nlist: usize,
-    d: usize,
-) -> Vec<f32> {
+fn fill_precomputed_table(table: &mut [f32], centroids: &[f32], pq: &ProductQuantizer, d: usize) {
     let m = pq.m();
     let ksub = pq.ksub();
     let dsub = pq.dsub();
-    let table_size = nlist * m * ksub;
-    let mut table = vec![0.0f32; table_size];
 
     let pq_norms = pq.compute_centroid_norms();
     table
@@ -1323,8 +1346,6 @@ fn compute_precomputed_table(
                 }
             }
         });
-
-    table
 }
 
 #[cfg(test)]

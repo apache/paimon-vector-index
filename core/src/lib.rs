@@ -39,6 +39,7 @@ pub mod ivfsq;
 pub mod ivfsq_io;
 pub mod kmeans;
 pub mod logging;
+pub mod memory;
 pub mod opq;
 pub mod pq;
 mod preload;

@@ -164,14 +164,37 @@ impl Drop for SearchCall {
 pub(crate) struct ObservedReader<R> {
     inner: R,
     pub(crate) preload: crate::preload::Preload,
+    pub(crate) allocator: Option<Arc<dyn crate::memory::MemoryAllocator>>,
+    started: bool,
     pub(crate) observation: SearchObservation,
 }
 
 impl<R> ObservedReader<R> {
+    pub(crate) fn set_memory_allocator(
+        &mut self,
+        allocator: Arc<dyn crate::memory::MemoryAllocator>,
+    ) -> io::Result<()> {
+        if self.started || self.allocator.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "install one allocator before reading index data",
+            ));
+        }
+        self.allocator = Some(allocator);
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inner_mut(&mut self) -> &mut R {
+        &mut self.inner
+    }
+
     pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
             preload: Default::default(),
+            allocator: None,
+            started: false,
             observation: SearchObservation::default(),
         }
     }
@@ -183,7 +206,9 @@ impl<R: SeekRead> ObservedReader<R> {
         span: crate::preload::ListSpan,
         metadata: usize,
     ) -> io::Result<bool> {
-        self.preload.load(&mut self.inner, span, metadata)
+        self.started = true;
+        self.preload
+            .load(&mut self.inner, span, metadata, &self.allocator)
     }
 }
 
@@ -193,6 +218,7 @@ impl<R: SeekRead> SeekRead for ObservedReader<R> {
             return Ok(());
         }
         if !ranges.is_empty() {
+            self.started = true;
             self.observation.update(|stats| {
                 stats.read_calls = stats.read_calls.saturating_add(1);
                 stats.read_ranges = stats.read_ranges.saturating_add(ranges.len() as u64);
@@ -208,6 +234,8 @@ impl<R: SeekRead> SeekRead for ObservedReader<R> {
         Ok(self.inner.try_clone_reader()?.map(|inner| Self {
             inner,
             preload: self.preload.clone(),
+            allocator: self.allocator.clone(),
+            started: self.started,
             observation: self.observation.clone(),
         }))
     }

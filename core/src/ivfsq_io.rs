@@ -516,7 +516,7 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             .collect()
     }
 
-    fn read_scan_lists(&mut self, list_ids: &[usize]) -> io::Result<Vec<Arc<SqListData>>> {
+    fn read_scan_lists(&mut self, list_ids: &[usize]) -> io::Result<Vec<Arc<SqScanList>>> {
         self.read_scan_lists_with_count(list_ids)
             .map(|(lists, _)| lists)
     }
@@ -524,11 +524,18 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
     fn read_scan_lists_with_count(
         &mut self,
         list_ids: &[usize],
-    ) -> io::Result<(Vec<Arc<SqListData>>, usize)> {
+    ) -> io::Result<(Vec<Arc<SqScanList>>, usize)> {
         if self.list_cache.is_none() {
             let lists = self.read_inverted_lists(list_ids)?;
             let reads = lists.iter().filter(|list| !list.ids.is_empty()).count();
-            return Ok((lists.into_iter().map(Arc::new).collect(), reads));
+            return Ok((
+                lists
+                    .into_iter()
+                    .map(SqScanList::from)
+                    .map(Arc::new)
+                    .collect(),
+                reads,
+            ));
         }
         let mut results = vec![None; list_ids.len()];
         let mut misses = Vec::new();
@@ -568,14 +575,20 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             let loaded = self.read_inverted_lists(&missing_ids)?;
             reads = loaded.iter().filter(|list| !list.ids.is_empty()).count();
             for ((position, list_id), list) in misses.into_iter().zip(loaded) {
+                let mut list = SqScanList::from(list);
+                let cache = self.list_cache.as_mut().unwrap();
+                let cacheable = list.retained_bytes() <= cache.capacity_bytes
+                    && list.codes.retain_with(&self.reader.allocator).is_ok();
                 let list = Arc::new(list);
-                self.list_cache.as_mut().unwrap().insert(CachedSqList {
-                    offset: self.list_offsets[list_id],
-                    count: self.list_counts[list_id],
-                    id_bytes_len: self.list_id_bytes_lens[list_id],
-                    d: self.d,
-                    list: Arc::clone(&list),
-                });
+                if cacheable {
+                    cache.insert(CachedSqList {
+                        offset: self.list_offsets[list_id],
+                        count: self.list_counts[list_id],
+                        id_bytes_len: self.list_id_bytes_lens[list_id],
+                        d: self.d,
+                        list: Arc::clone(&list),
+                    });
+                }
                 results[position] = Some(list);
             }
         }
@@ -1316,20 +1329,44 @@ pub struct SqListData {
     pub codes: Vec<u8>,
 }
 
+// The public list API still returns owned vectors. Only the scan cache
+// needs shared backing storage and optional host admission.
+struct SqScanList {
+    list_id: usize,
+    ids: Vec<i64>,
+    codes: crate::memory::SharedBuffer<u8>,
+}
+
+impl From<SqListData> for SqScanList {
+    fn from(list: SqListData) -> Self {
+        Self {
+            list_id: list.list_id,
+            ids: list.ids,
+            codes: list.codes.into(),
+        }
+    }
+}
+
 struct CachedSqList {
     offset: i64,
     count: i32,
     id_bytes_len: i32,
     d: usize,
-    list: Arc<SqListData>,
+    list: Arc<SqScanList>,
 }
 
 impl CachedSqList {
     fn retained_bytes(&self) -> usize {
-        size_of::<SqListData>()
+        self.list.retained_bytes()
+    }
+}
+
+impl SqScanList {
+    fn retained_bytes(&self) -> usize {
+        size_of::<SqScanList>()
             + 2 * size_of::<usize>()
-            + self.list.ids.capacity() * size_of::<i64>()
-            + self.list.codes.capacity()
+            + self.ids.capacity() * size_of::<i64>()
+            + self.codes.retained_bytes()
     }
 }
 
@@ -1471,7 +1508,7 @@ fn scan_sq_range_chunk<C: Collector + Send>(
 
 fn scan_sq_list<C: Collector>(
     query: &[f32],
-    list: &SqListData,
+    list: &SqScanList,
     centroid: &[f32],
     sq: &ScalarQuantizer,
     metric: MetricType,
@@ -2108,10 +2145,10 @@ mod tests {
                 count: 1,
                 id_bytes_len: 1,
                 d: bytes,
-                list: Arc::new(SqListData {
+                list: Arc::new(SqScanList {
                     list_id,
                     ids: vec![list_id as i64],
-                    codes: vec![0; bytes],
+                    codes: vec![0; bytes].into(),
                 }),
             }
         }

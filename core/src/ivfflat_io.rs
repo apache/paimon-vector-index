@@ -235,7 +235,7 @@ impl FlatListData {
 /// original I/O allocation directly instead of parsing and copying every raw
 /// vector into a second allocation.
 struct AlignedFlatPayload {
-    storage: Vec<f32>,
+    storage: crate::memory::SharedBuffer<f32>,
     read_start: usize,
     payload_len: usize,
     vector_start: usize,
@@ -268,7 +268,7 @@ impl AlignedFlatPayload {
         })?;
         let storage_len = storage_bytes.div_ceil(size_of::<f32>());
         Ok(Self {
-            storage: vec![0.0; storage_len],
+            storage: vec![0.0; storage_len].into(),
             read_start,
             payload_len,
             vector_start,
@@ -280,7 +280,7 @@ impl AlignedFlatPayload {
 
     fn empty() -> Self {
         Self {
-            storage: Vec::new(),
+            storage: Default::default(),
             read_start: 0,
             payload_len: 0,
             vector_start: 0,
@@ -695,9 +695,19 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let missing_ids = misses.iter().map(|&(_, id)| id).collect::<Vec<_>>();
             let loaded = self.read_inverted_lists(&missing_ids)?;
             reads = loaded.iter().filter(|list| !list.ids.is_empty()).count();
-            for ((position, _), list) in misses.into_iter().zip(loaded) {
+            for ((position, _), mut list) in misses.into_iter().zip(loaded) {
+                // Rejected admissions can still be scanned by this query.
+                let cache = self.list_cache.as_mut().unwrap();
+                let cacheable = list.retained_bytes() <= cache.capacity_bytes
+                    && list
+                        .payload
+                        .storage
+                        .retain_with(&self.reader.allocator)
+                        .is_ok();
                 let list = Arc::new(list);
-                self.list_cache.as_mut().unwrap().insert(&list);
+                if cacheable {
+                    cache.insert(&list);
+                }
                 results[position] = Some(list);
             }
         }
@@ -1518,7 +1528,7 @@ impl FlatListData {
         size_of::<FlatListData>()
             + 2 * size_of::<usize>()
             + self.ids.capacity() * size_of::<i64>()
-            + self.payload.storage.capacity() * size_of::<f32>()
+            + self.payload.storage.retained_bytes()
             + decoded_bytes
     }
 }

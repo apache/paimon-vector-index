@@ -349,7 +349,7 @@ struct ExactRerankReference<'a> {
 
 enum WindowPayload {
     Owned(Vec<u8>),
-    Shared(Arc<Vec<u8>>),
+    Shared(Arc<crate::memory::SharedBuffer<u8>>),
 }
 
 impl WindowPayload {
@@ -487,8 +487,8 @@ fn prepare_adjacency_window_cache(
     )
 }
 
-fn share_window_payload(payload: Vec<u8>) -> Arc<Vec<u8>> {
-    Arc::new(payload)
+fn share_window_payload(payload: Vec<u8>) -> Arc<crate::memory::SharedBuffer<u8>> {
+    Arc::new(payload.into())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,7 +573,6 @@ impl VectorWindowCache {
         self.recency.touch(offset);
     }
 
-    #[cfg(test)]
     fn remove(&mut self, offset: u64) -> Option<WindowPayload> {
         let payload = self.entries.remove(&offset)?;
         self.retained_capacity = self.retained_capacity.saturating_sub(payload.capacity());
@@ -588,10 +587,20 @@ impl VectorWindowCache {
         }
     }
 
-    fn touch_windows(&mut self, windows: &[ReadWindow]) {
+    fn finish_rerank(&mut self, windows: &[ReadWindow], host_managed: bool) {
         for window in windows {
-            debug_assert!(self.entries.contains_key(&window.offset));
-            self.recency.touch(window.offset);
+            // Host refusals and reads that timed out waiting for another loader
+            // can serve this rerank, but cannot become unaccounted cache hits.
+            if host_managed
+                && !matches!(
+                    self.entries.get(&window.offset),
+                    Some(WindowPayload::Shared(data)) if data.is_host_allocated()
+                )
+            {
+                self.remove(window.offset);
+            } else {
+                self.recency.touch(window.offset);
+            }
         }
     }
 
@@ -2765,20 +2774,20 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             .last_search_stats
             .raw_vector_cache_evictions
             .saturating_add(preparation_evictions);
-        let cache_load = self.load_vector_windows(&windows, window_cache, window_buffers)?;
-        self.last_search_stats.raw_vector_cache_hits = self
-            .last_search_stats
-            .raw_vector_cache_hits
-            .saturating_add(cache_load.hits);
-        self.last_search_stats.raw_vector_cache_misses = self
-            .last_search_stats
-            .raw_vector_cache_misses
-            .saturating_add(cache_load.misses);
-        self.last_search_stats.raw_vector_cache_evictions = self
-            .last_search_stats
-            .raw_vector_cache_evictions
-            .saturating_add(cache_load.evictions);
         let result = (|| {
+            let cache_load = self.load_vector_windows(&windows, window_cache, window_buffers)?;
+            self.last_search_stats.raw_vector_cache_hits = self
+                .last_search_stats
+                .raw_vector_cache_hits
+                .saturating_add(cache_load.hits);
+            self.last_search_stats.raw_vector_cache_misses = self
+                .last_search_stats
+                .raw_vector_cache_misses
+                .saturating_add(cache_load.misses);
+            self.last_search_stats.raw_vector_cache_evictions = self
+                .last_search_stats
+                .raw_vector_cache_evictions
+                .saturating_add(cache_load.evictions);
             let mut exact = BinaryHeap::new();
             exact
                 .try_reserve(top_k.min(candidates.len()))
@@ -2811,7 +2820,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             Ok((ids, distances))
         })();
         if retain_vector_windows && result.is_ok() {
-            window_cache.touch_windows(&windows);
+            window_cache.finish_rerank(&windows, self.has_host_allocator());
             let evictions = window_cache.trim(window_buffers, raw_vector_cache_bytes);
             self.last_search_stats.raw_vector_cache_evictions = self
                 .last_search_stats
@@ -3125,7 +3134,9 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                         }
                     }
                 }
-                scratch.vector_windows.touch_windows(chunk_windows);
+                scratch
+                    .vector_windows
+                    .finish_rerank(chunk_windows, self.has_host_allocator());
                 let evictions = scratch
                     .vector_windows
                     .trim(&mut scratch.window_buffers, raw_vector_cache_bytes);
@@ -3520,17 +3531,15 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 }
                 for (window, payload) in reserved.into_iter().zip(payloads) {
                     let payload = share_window_payload(payload);
-                    local_cache.insert(window.offset, WindowPayload::Shared(Arc::clone(&payload)));
                     let overhead = if window.length < DISKANN_PAGE_SIZE as usize {
                         ADJACENCY_RECORD_METADATA_BYTES
                     } else {
                         0
                     };
-                    let (evictions, lock_metrics) = self.adjacency_cache()?.publish_with_overhead(
-                        window.offset,
-                        payload,
-                        overhead,
-                    )?;
+                    let (evictions, lock_metrics, payload) = self
+                        .adjacency_cache()?
+                        .publish_with_overhead(window.offset, payload, overhead)?;
+                    local_cache.insert(window.offset, WindowPayload::Shared(payload));
                     self.last_search_stats
                         .record_adjacency_cache_lock(lock_metrics);
                     self.last_search_stats.adjacency_cache_evictions = self
@@ -3761,11 +3770,11 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                     return Err(error);
                 }
                 for (window, payload) in reserved.into_iter().zip(payloads) {
-                    let payload = share_window_payload(payload);
-                    cache.insert(window.offset, WindowPayload::Shared(Arc::clone(&payload)));
-                    stats.evictions = stats.evictions.saturating_add(
-                        self.raw_vector_cache()?.publish(window.offset, payload)?.0,
-                    );
+                    let (evictions, _, payload) = self
+                        .raw_vector_cache()?
+                        .publish(window.offset, share_window_payload(payload))?;
+                    cache.insert(window.offset, WindowPayload::Shared(payload));
+                    stats.evictions = stats.evictions.saturating_add(evictions);
                 }
             }
 
@@ -4920,9 +4929,9 @@ mod tests {
                 cache.lookup_or_reserve(7, 4).unwrap().0,
                 SharedWindowCacheLookup::Loading
             ));
-            cache.publish(7, Arc::new(vec![3; 4])).unwrap();
+            cache.publish(7, Arc::new(vec![3; 4].into())).unwrap();
             assert_eq!(
-                &**cache
+                &***cache
                     .wait_for(7, 4, Instant::now() + SHARED_WINDOW_CACHE_WAIT_TIMEOUT)
                     .unwrap()
                     .0
@@ -8178,7 +8187,7 @@ mod tests {
         #[derive(Clone)]
         struct LoanTrackingReader {
             inner: CloneCountingReader,
-            previous: Arc<Mutex<Vec<Weak<Vec<u8>>>>>,
+            previous: Arc<Mutex<Vec<Weak<crate::memory::SharedBuffer<u8>>>>>,
             inspect_prefix: Arc<AtomicBool>,
             fail_prefix: Arc<AtomicBool>,
             prefix_checks: Arc<AtomicUsize>,
