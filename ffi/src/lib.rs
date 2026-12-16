@@ -1083,6 +1083,33 @@ pub unsafe extern "C" fn paimon_vindex_reader_optimize_for_search(
     })
 }
 
+/// Try to retain all IVF posting lists. Requires exclusive access to the reader.
+/// On success, out_loaded is 1 for a resident image and 0 for a streaming reader.
+/// A storage error leaves the reader usable and the operation can be retried.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_vindex_reader_preload(
+    handle: *mut PaimonVindexReaderHandle,
+    out_loaded: *mut c_int,
+) -> c_int {
+    ffi_status(|| {
+        if out_loaded.is_null() {
+            return Err("out_loaded pointer is null".to_string());
+        }
+        unsafe {
+            *out_loaded = 0;
+        }
+        let reader = unsafe { reader_mut(handle) }?;
+        let loaded = reader
+            .inner
+            .preload()
+            .map_err(|e| format!("preload: {e}"))?;
+        unsafe {
+            *out_loaded = c_int::from(loaded);
+        }
+        Ok(())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn paimon_vindex_reader_warmup_queries(
     handle: *mut PaimonVindexReaderHandle,

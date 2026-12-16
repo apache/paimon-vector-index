@@ -1276,3 +1276,82 @@ fn pq_streaming_shares_reads_filters_and_propagates_errors() {
         );
     }
 }
+
+#[test]
+fn explicit_preload_covers_all_ivf_search_paths_and_retries_io() {
+    use paimon_vindex_core::index::VectorIndexReaderOptions;
+    use paimon_vindex_core::io::{ReadRequest, SeekRead};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+
+    struct Input {
+        bytes: Cursor<Vec<u8>>,
+        reject: Arc<AtomicBool>,
+    }
+    impl SeekRead for Input {
+        fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+            if self.reject.load(Ordering::Relaxed) {
+                return Err(io::Error::other("injected read failure"));
+            }
+            self.bytes.pread(ranges)
+        }
+    }
+    for family in FAMILIES {
+        let metric = if matches!(family, Family::Sq) {
+            MetricType::Cosine
+        } else {
+            MetricType::L2
+        };
+        let source = fixture(family, metric);
+        let bytes = source.bytes();
+        let query = &source.centroids()[..DIMENSION];
+        let params = VectorSearchParams::new(3, LISTS);
+        let range = VectorRangeSearchParams::ivf(band(metric), LISTS);
+        let filter = filter_bytes((1000..1111).step_by(2));
+        let mut reference = VectorIndexReader::open(Cursor::new(bytes.clone())).unwrap();
+        let expected = reference.search(query, params).unwrap();
+        let batch = query.repeat(2);
+        let wanted = reference.search_batch(&batch, 2, params).unwrap();
+        let filtered = reference
+            .search_with_roaring_filter(query, params, &filter)
+            .unwrap();
+        let full = reference.range_search(query, range).unwrap();
+        let mut streaming = VectorIndexReader::open_with_options(
+            Cursor::new(bytes.clone()),
+            VectorIndexReaderOptions::new(1),
+        )
+        .unwrap();
+        assert!(!streaming.preload().unwrap());
+        assert_eq!(streaming.search(query, params).unwrap(), expected);
+
+        let reject = Arc::new(AtomicBool::new(false));
+        let mut reader = VectorIndexReader::open(Input {
+            bytes: Cursor::new(bytes),
+            reject: reject.clone(),
+        })
+        .unwrap();
+        reader.search(query, params).unwrap();
+        let stats = reader.search_stats();
+        reject.store(true, Ordering::Relaxed);
+        assert!(reader.preload().is_err());
+        reject.store(false, Ordering::Relaxed);
+        assert!(reader.preload().unwrap());
+        assert_eq!(reader.search_stats(), stats);
+        reject.store(true, Ordering::Relaxed);
+        assert!(reader.preload().unwrap());
+        assert_eq!(reader.search(query, params).unwrap(), expected);
+        assert_eq!(reader.search_batch(&batch, 2, params).unwrap(), wanted);
+        assert_eq!(
+            reader
+                .search_with_roaring_filter(query, params, &filter)
+                .unwrap(),
+            filtered
+        );
+        assert_eq!(reader.search_stats().read_calls, 0);
+        let actual = reader.range_search(query, range).unwrap();
+        assert_eq!(result_pairs(&actual, 0), result_pairs(&full, 0));
+        assert_eq!(actual.call_stats().list_reads(), 0);
+    }
+}

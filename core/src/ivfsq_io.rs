@@ -408,8 +408,10 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
         let list_cache =
             SqListCache::new(nlist, options.memory_budget_bytes.saturating_sub(resident));
 
+        let mut reader = crate::search_stats::ObservedReader::new(reader);
+        reader.preload.budget = options.memory_budget_bytes.saturating_sub(resident);
         Ok(Self {
-            reader: crate::search_stats::ObservedReader::new(reader),
+            reader,
             d,
             nlist,
             metric,
@@ -423,6 +425,21 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             loaded: true,
             list_cache,
         })
+    }
+
+    pub(crate) fn preload_lists(&mut self) -> io::Result<bool> {
+        self.ensure_loaded()?;
+        if self.reader.preload.is_loaded() {
+            return Ok(true);
+        }
+        let span =
+            crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
+        if !self.reader.preload_lists(span, 0)? {
+            return Ok(false);
+        }
+        // The encoded image and decoded FIFO share the same budget.
+        self.list_cache = SqListCache::new(self.nlist, self.reader.preload.budget);
+        Ok(true)
     }
 
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
@@ -908,7 +925,9 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     [first_list * dimension..(first_list + 1) * dimension]
                     .to_vec();
                 let sq = self.list_sqs.get(first_list).unwrap_or(&self.sq).clone();
-                builder.record_list_read();
+                if !self.reader.preload.is_loaded() {
+                    builder.record_list_read();
+                }
                 self.for_each_streamed_list_chunk(first_list, |ids, codes| {
                     let masks = filter.map(|filter| sq_filter_masks(ids, filter));
                     let selection = SqRowSelection::from_masks(masks.as_deref());
@@ -961,7 +980,9 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
             let (lists, reads) =
                 self.read_scan_lists_with_count(&unique_lists[batch_start..batch_end])?;
             for _ in 0..reads {
-                builder.record_list_read();
+                if !self.reader.preload.is_loaded() {
+                    builder.record_list_read();
+                }
             }
             let masks = filter.map(|filter| {
                 lists

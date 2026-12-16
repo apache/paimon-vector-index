@@ -120,6 +120,10 @@ impl<R> MeasuredSeekRead<R> {
 
 impl<R: SeekRead> SeekRead for MeasuredSeekRead<R> {
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+        // The resident image serves the entire request, without adapter I/O.
+        if self.inner.preload.is_loaded() {
+            return self.inner.pread(ranges);
+        }
         let measurement = self.metrics.as_ref().map(|_| {
             let requested_bytes = ranges.iter().fold(0usize, |total, request| {
                 total.saturating_add(request.buf.len())
@@ -510,6 +514,7 @@ fn u64_to_i64(value: u64, field: &str) -> io::Result<i64> {
 
 // --- Reader ---
 
+/// Validate the decode peak, but return only the bytes kept alongside lists.
 fn pq_metadata_bytes(
     d: usize,
     nlist: usize,
@@ -530,11 +535,15 @@ fn pq_metadata_bytes(
             .checked_add(centroids)?
             .checked_add(codebook)?
             .checked_add(table)?;
-        wire.checked_mul(2)?
+        let decoded = wire
             .checked_add(m.checked_mul(ksub)?.checked_mul(4)?)?
-            .checked_add(m.checked_add(1)?.checked_mul(size_of::<usize>())?)
+            .checked_add(m.checked_add(1)?.checked_mul(size_of::<usize>())?)?;
+        // The wire buffer is dropped before search. The lazy transpose can
+        // coexist with the original codebook and the posting image.
+        Some((decoded.checked_add(wire)?, decoded.checked_add(codebook)?))
     })();
-    validate_reader_metadata_bytes(bytes)
+    validate_reader_metadata_bytes(bytes.map(|(peak, _)| peak))?;
+    validate_reader_metadata_bytes(bytes.map(|(_, retained)| retained))
 }
 
 pub struct IVFPQIndexReader<R: SeekRead> {
@@ -690,6 +699,30 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
 
     pub(crate) fn end_read_metrics(&mut self) -> ReadMetrics {
         self.reader.metrics.take().unwrap_or_default()
+    }
+
+    pub(crate) fn preload_lists(&mut self) -> io::Result<bool> {
+        self.ensure_loaded()?;
+        if self.reader.inner.preload.is_loaded() {
+            return Ok(true);
+        }
+        // Reserve space for an optional table even if optimize_for_search
+        // is called later. Loading the lists must not change scoring mode.
+        let table_bytes = if self.metric == MetricType::L2 && self.by_residual {
+            self.nlist
+                .saturating_mul(self.m)
+                .saturating_mul(self.ksub)
+                .saturating_mul(size_of::<f32>())
+        } else {
+            0
+        };
+        let metadata = pq_metadata_bytes(self.d, self.nlist, self.m, self.ksub, self.has_opq)?
+            .saturating_add(size_of::<Self>())
+            .saturating_add(table_bytes);
+        let span =
+            crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
+        let input = &mut self.reader.inner;
+        input.preload_lists(span, metadata)
     }
 
     /// Load centroids, codebooks, and offset table. Called automatically on first search.
@@ -1547,6 +1580,19 @@ mod tests {
             .unwrap();
         assert_eq!(actual_ids, expected.0);
         assert_eq!(actual_codes, expected.1);
+    }
+
+    #[test]
+    fn pq_preload_budgets_the_transpose_without_the_decode_buffer() {
+        let retained = pq_metadata_bytes(128, 4096, 16, 256, false).unwrap();
+        let wire = 4096 * (128 * 4 + 16) + 128 * 256 * 4;
+        let decoded = wire + 16 * 256 * 4 + 17 * size_of::<usize>();
+        assert_eq!(retained, decoded + 128 * 256 * 4);
+        let lists = 3 << 20;
+        let budget = 6 << 20;
+        assert!(decoded + wire <= budget);
+        assert!(retained + lists <= budget);
+        assert!(decoded + wire + lists > budget);
     }
 
     #[test]

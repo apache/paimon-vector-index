@@ -303,11 +303,14 @@ fn rq_metadata_bytes(d: usize, nlist: usize, rounds: u32) -> io::Result<usize> {
             .checked_mul(d)?
             .checked_mul(4)?
             .checked_add(nlist.checked_mul(16)?)?;
-        wire.checked_mul(2)?
+        let retained = wire
             .checked_add(nlist.checked_mul(4)?)?
-            .checked_add(RQRotation::allocation_bytes(d, rounds)?)
+            .checked_add(RQRotation::allocation_bytes(d, rounds)?)?;
+        Some((retained.checked_add(wire)?, retained))
     })();
-    validate_reader_metadata_bytes(bytes)
+    // Preloading starts after the temporary wire buffer has been dropped.
+    validate_reader_metadata_bytes(bytes.map(|(peak, _)| peak))?;
+    validate_reader_metadata_bytes(bytes.map(|(_, retained)| retained))
 }
 
 fn rq_stream_chunk_rows(
@@ -519,6 +522,20 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
 
     pub(crate) fn set_last_search_stats(&mut self, stats: IVFRQSearchStats) {
         self.last_search_stats = stats;
+    }
+
+    pub(crate) fn preload_lists(&mut self) -> io::Result<bool> {
+        self.ensure_loaded()?;
+        if self.reader.preload.is_loaded() {
+            return Ok(true);
+        }
+        let metadata = rq_metadata_bytes(self.d, self.nlist, self.rotation_rounds)?
+            .saturating_add(size_of::<Self>());
+        let span = crate::preload::ListSpan::new(&self.list_offsets, |id| {
+            Ok(self.list_payload_meta(id)?.map_or(0, |m| m.payload_len))
+        })?;
+        let input = &mut self.reader;
+        input.preload_lists(span, metadata)
     }
 
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
@@ -1021,14 +1038,16 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
                         },
                     )
                 })?;
-                builder.record_list_read();
+                if !self.reader.preload.is_loaded() {
+                    builder.record_list_read();
+                }
                 batch_start += 1;
                 continue;
             }
             let batch_end = batch_start + self.batch_read_end(&unique_lists[batch_start..])?;
             let loaded_lists = self.read_inverted_lists(&unique_lists[batch_start..batch_end])?;
             for list in &loaded_lists {
-                if !list.ids.is_empty() {
+                if !list.ids.is_empty() && !self.reader.preload.is_loaded() {
                     builder.record_list_read();
                 }
             }
@@ -2005,6 +2024,21 @@ mod tests {
     use std::io::{Cursor, Read, Seek, SeekFrom};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn rq_preload_budgets_decoded_metadata_and_rotation_only() {
+        let retained = rq_metadata_bytes(128, 4096, 4).unwrap();
+        let wire = 4096 * (128 * 4 + 16);
+        assert_eq!(
+            retained,
+            wire + 4096 * 4 + RQRotation::allocation_bytes(128, 4).unwrap()
+        );
+        let lists = 3 << 20;
+        let budget = 6 << 20;
+        assert!(retained + wire <= budget);
+        assert!(retained + lists <= budget);
+        assert!(retained + wire + lists > budget);
+    }
 
     #[derive(Default)]
     struct ReaderStats {

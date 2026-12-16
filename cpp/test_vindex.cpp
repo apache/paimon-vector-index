@@ -215,6 +215,20 @@ static void run_roundtrip(
         ASSERT_TRUE(read_plan.window_bytes > 0);
     }
 
+    {
+        paimon::vindex::Reader preload_reader(make_input(buf), 8 * 1024 * 1024);
+        const bool ivf = expected_index_type != PAIMON_VINDEX_INDEX_TYPE_DISKANN;
+        ASSERT_EQ(preload_reader.preload(), ivf);
+        ASSERT_EQ(preload_reader.preload(), ivf);
+        if (ivf) {
+            auto query = query_for_center(0.0f);
+            auto result = preload_reader.search(query.data(), paimon::vindex::SearchParams{2, 4});
+            ASSERT_EQ(result.ids.size(), 2);
+            ASSERT_EQ(preload_reader.search_stats().read_calls, 0);
+            paimon::vindex::Reader streaming(make_input(buf), 1);
+            ASSERT_TRUE(!streaming.preload());
+        }
+    }
     reader.optimize_for_search();
     if (expected_index_type == PAIMON_VINDEX_INDEX_TYPE_IVF_FLAT) {
         ASSERT_TRUE(reentrant_attempted);

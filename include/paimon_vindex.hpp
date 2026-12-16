@@ -686,6 +686,14 @@ public:
         check(paimon_vindex_reader_optimize_for_search(require_open()));
     }
 
+    // Retain all IVF posting lists when they fit. False leaves streaming available.
+    bool preload() {
+        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        int loaded = 0;
+        check(paimon_vindex_reader_preload(require_open(), &loaded));
+        return loaded != 0;
+    }
+
     void warmup_queries(
             const float* queries, size_t query_count, size_t l_search = 0) {
         std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
