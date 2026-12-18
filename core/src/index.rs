@@ -1682,7 +1682,7 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
         let magic = u32::from_le_bytes(header[0..4].try_into().unwrap());
 
-        match magic {
+        let mut index = match magic {
             IVFFLAT_MAGIC => Ok(Self::IvfFlat(
                 IVFFlatIndexReader::open_with_header_and_options(reader, header, options)?,
             )),
@@ -1702,7 +1702,14 @@ impl<R: SeekRead> VectorIndexReader<R> {
                 io::ErrorKind::InvalidData,
                 format!("unknown vector index magic: 0x{:08X}", magic),
             )),
+        }?;
+        match &mut index {
+            Self::IvfPq(r) => r.reader.inner.preload.budget = options.memory_budget_bytes,
+            Self::IvfRq(r) => r.reader.preload.budget = options.memory_budget_bytes,
+            // FLAT and SQ configure their cache budgets after loading metadata.
+            _ => {}
         }
+        Ok(index)
     }
 
     pub fn index_type(&self) -> IndexType {

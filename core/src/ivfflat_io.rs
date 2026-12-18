@@ -440,6 +440,21 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
         })
     }
 
+    pub(crate) fn preload_lists(&mut self) -> io::Result<bool> {
+        self.ensure_loaded()?;
+        if self.reader.preload.is_loaded() {
+            return Ok(true);
+        }
+        let span =
+            crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
+        if !self.reader.preload_lists(span, 0)? {
+            return Ok(false);
+        }
+        // The encoded image and decoded FIFO share the same budget.
+        self.list_cache = FlatListCache::new(self.nlist, self.reader.preload.budget);
+        Ok(true)
+    }
+
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
         if self.loaded {
             return Ok(());
@@ -518,6 +533,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             + self.list_offsets.capacity() * size_of::<i64>()
             + self.list_counts.capacity() * size_of::<i32>()
             + self.list_id_bytes_lens.capacity() * size_of::<i32>();
+        self.reader.preload.budget = self.memory_budget_bytes.saturating_sub(resident);
         self.list_cache = FlatListCache::new(
             self.nlist,
             self.memory_budget_bytes.saturating_sub(resident),
@@ -1136,7 +1152,9 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let (loaded_lists, reads) =
                 self.read_scan_lists(&unique_lists[batch_start..batch_end])?;
             for _ in 0..reads {
-                builder.record_list_read();
+                if !self.reader.preload.is_loaded() {
+                    builder.record_list_read();
+                }
             }
             let scan_components = loaded_lists
                 .iter()
@@ -1191,7 +1209,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
     /// chunks are counted once on entering that branch, so any given list is
     /// counted exactly once.
     fn record_list_read_for(&self, builder: &mut RangeResultBuilder, list_id: usize) {
-        if self.list_counts[list_id] > 0 {
+        if self.list_counts[list_id] > 0 && !self.reader.preload.is_loaded() {
             builder.record_list_read();
         }
     }

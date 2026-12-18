@@ -41,6 +41,7 @@ pub mod kmeans;
 pub mod logging;
 pub mod opq;
 pub mod pq;
+mod preload;
 pub mod range;
 pub mod read_options;
 pub mod rq;

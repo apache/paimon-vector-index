@@ -163,6 +163,7 @@ impl Drop for SearchCall {
 
 pub(crate) struct ObservedReader<R> {
     inner: R,
+    pub(crate) preload: crate::preload::Preload,
     pub(crate) observation: SearchObservation,
 }
 
@@ -170,13 +171,27 @@ impl<R> ObservedReader<R> {
     pub(crate) fn new(inner: R) -> Self {
         Self {
             inner,
+            preload: Default::default(),
             observation: SearchObservation::default(),
         }
     }
 }
 
+impl<R: SeekRead> ObservedReader<R> {
+    pub(crate) fn preload_lists(
+        &mut self,
+        span: crate::preload::ListSpan,
+        metadata: usize,
+    ) -> io::Result<bool> {
+        self.preload.load(&mut self.inner, span, metadata)
+    }
+}
+
 impl<R: SeekRead> SeekRead for ObservedReader<R> {
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+        if self.preload.read(ranges)? {
+            return Ok(());
+        }
         if !ranges.is_empty() {
             self.observation.update(|stats| {
                 stats.read_calls = stats.read_calls.saturating_add(1);
@@ -192,6 +207,7 @@ impl<R: SeekRead> SeekRead for ObservedReader<R> {
     fn try_clone_reader(&self) -> io::Result<Option<Self>> {
         Ok(self.inner.try_clone_reader()?.map(|inner| Self {
             inner,
+            preload: self.preload.clone(),
             observation: self.observation.clone(),
         }))
     }

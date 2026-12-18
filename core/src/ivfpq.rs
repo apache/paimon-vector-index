@@ -1999,13 +1999,17 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                     let query_index = query.query_index;
                     query_states[query_index] = Some(query);
                 }
-                builder.record_list_read();
+                if !self.reader.inner.preload.is_loaded() {
+                    builder.record_list_read();
+                }
                 batch_start += 1;
             } else {
                 let batch_end = batch_start + self.batch_read_end(&list_ids[batch_start..])?;
                 let lists = self.read_inverted_list_payloads(&list_ids[batch_start..batch_end])?;
                 for list in lists {
-                    builder.record_list_read();
+                    if !self.reader.inner.preload.is_loaded() {
+                        builder.record_list_read();
+                    }
                     let centroid = self.by_residual.then(|| {
                         &self.quantizer_centroids
                             [list.list_id * self.d..(list.list_id + 1) * self.d]
@@ -2445,6 +2449,14 @@ struct IvfpqBatchTiming {
 }
 
 impl IvfpqBatchTiming {
+    fn record_reads(&mut self, reads: crate::io::ReadMetrics) {
+        self.io_read = reads.elapsed;
+        // Both batch and streamed reads accumulated I/O plus decode above.
+        self.decode = self.decode.saturating_sub(self.io_read);
+        self.read_calls = reads.calls;
+        self.requested_bytes = reads.requested_bytes;
+    }
+
     fn record_scan_work(
         &mut self,
         rows: usize,
@@ -3271,12 +3283,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
         batch_start = batch_end;
     }
     if timing_enabled {
-        let read_metrics = reader.end_read_metrics();
-        timing.io_read = read_metrics.elapsed;
-        // Both batch and streamed reads accumulated I/O plus decode above.
-        timing.decode = timing.decode.saturating_sub(timing.io_read);
-        timing.read_calls = read_metrics.calls;
-        timing.requested_bytes = read_metrics.requested_bytes;
+        timing.record_reads(reader.end_read_metrics());
     }
 
     let finalize_started = timing_enabled.then(Instant::now);
@@ -4874,6 +4881,46 @@ mod tests {
         let mut actual = filtered_heap.into_sorted();
         actual.sort_unstable_by_key(|&(_, id)| id);
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn batch_timing_counts_only_storage_reads() {
+        use crate::io::{write_index, IVFPQIndexReader, PosWriter};
+        let data = generate_clustered_data(600, 16, 4, 91);
+        let mut index = IVFPQIndex::new(16, 4, 4, MetricType::L2, false);
+        index.train(&data, 600);
+        index.add(&data, &(0..600).collect::<Vec<i64>>(), 600);
+        let mut bytes = Vec::new();
+        write_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        let mut reader = IVFPQIndexReader::open(Cursor::new(bytes)).unwrap();
+        reader.ensure_loaded().unwrap();
+        let id = reader
+            .list_counts
+            .iter()
+            .position(|count| *count > 0)
+            .unwrap();
+        let size = reader.list_payload_len(id).unwrap();
+        for resident in [false, true] {
+            if resident {
+                reader.reader.inner.preload.budget = 1 << 20;
+                assert!(reader.preload_lists().unwrap());
+            }
+            reader.begin_read_metrics();
+            reader.read_inverted_list_payloads(&[id]).unwrap();
+            let mut timing = IvfpqBatchTiming::default();
+            timing.record_reads(reader.end_read_metrics());
+            let mut output = Vec::new();
+            timing
+                .write_to(&mut output, Duration::ZERO, 1, 1, 8, 1, 1, false)
+                .unwrap();
+            let output = String::from_utf8(output).unwrap();
+            if resident {
+                assert_eq!(timing.io_read, Duration::ZERO);
+                assert!(output.contains("read_calls=0 requested_bytes=0 "));
+            } else {
+                assert!(output.contains(&format!("read_calls=1 requested_bytes={size} ")));
+            }
+        }
     }
 
     #[test]
