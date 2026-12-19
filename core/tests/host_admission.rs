@@ -18,9 +18,11 @@
 //! Measure resident allocations after searches and check optional PQ admission.
 //! Keep this in a separate test binary so global allocation observations are isolated.
 
+use paimon_vindex_core::diskann::{DiskAnnBuildParams, DiskAnnIndex};
+use paimon_vindex_core::diskann_io::write_diskann_index;
 use paimon_vindex_core::distance::MetricType;
-use paimon_vindex_core::index::{VectorIndexReader, VectorSearchParams};
-use paimon_vindex_core::io::{write_index, PosWriter, ReadRequest, SeekRead};
+use paimon_vindex_core::index::{VectorIndexReader, VectorIndexReaderOptions, VectorSearchParams};
+use paimon_vindex_core::io::{write_index, PosWriter, ReadRequest, SeekRead, SeekReadCapabilities};
 use paimon_vindex_core::ivfpq::IVFPQIndex;
 use paimon_vindex_core::memory::MemoryAllocator;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -67,6 +69,7 @@ unsafe impl GlobalAlloc for ObservedAllocator {
 static GLOBAL: ObservedAllocator = ObservedAllocator;
 
 const TABLE_BYTES: usize = 4096 * 256 * 4;
+#[derive(Default)]
 struct HostAllocator {
     reject_table: bool,
     table_requests: AtomicUsize,
@@ -118,6 +121,13 @@ impl SeekRead for Input {
     fn try_clone_reader(&self) -> io::Result<Option<Self>> {
         Ok(Some(self.clone()))
     }
+
+    fn read_capabilities(&self) -> SeekReadCapabilities {
+        SeekReadCapabilities {
+            estimated_random_read_latency_nanos: 100,
+            ..Default::default()
+        }
+    }
 }
 
 // Keep allocation measurements serial in this isolated test binary.
@@ -126,6 +136,82 @@ fn retained_reader_allocations() {
     pq_table_is_built_only_in_admitted_host_storage();
     pq_transpose_uses_the_host();
     small_list_budgets_include_backing_arcs();
+    diskann_evicts_host_pages_after_row_id_lookup();
+}
+
+fn diskann_evicts_host_pages_after_row_id_lookup() {
+    const DIMENSION: usize = 128;
+    const ROWS: usize = 8192;
+    const BUDGET: usize = 704_512;
+    let mut seed = 1_u64;
+    let vectors = (0..ROWS * DIMENSION)
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 40) as f32 / 16777216.0
+        })
+        .collect::<Vec<_>>();
+    let mut index = DiskAnnIndex::new(
+        DIMENSION,
+        MetricType::L2,
+        16,
+        DiskAnnBuildParams {
+            max_degree: 8,
+            build_search_list_size: 16,
+            ..Default::default()
+        },
+    );
+    index.train(&vectors, ROWS).unwrap();
+    index.add(&vectors, &(0..ROWS as i64).collect::<Vec<_>>());
+    let mut bytes = Vec::new();
+    write_diskann_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+    let input = Input(Arc::new(bytes));
+    let params = VectorSearchParams::with_l_search(1, 8);
+
+    for query_count in [1, 2] {
+        let allocator = Arc::new(HostAllocator::default());
+        let mut reader = VectorIndexReader::open_with_options(
+            input.clone(),
+            VectorIndexReaderOptions::new(BUDGET),
+        )
+        .unwrap();
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        reader.optimize_for_search().unwrap();
+        let raw_before_lookup = reader.read_plan().unwrap().raw_vector_cache_bytes;
+        let mut search = |row: usize| {
+            let mut filter = Vec::new();
+            roaring::RoaringTreemap::from_iter([row as u64])
+                .serialize_into(&mut filter)
+                .unwrap();
+            let start = row * DIMENSION;
+            let query = &vectors[start..start + DIMENSION];
+            let (ids, _) = if query_count == 1 {
+                reader.search_with_roaring_filter(query, params, &filter)
+            } else {
+                reader.search_batch_with_roaring_filter(
+                    &query.repeat(query_count),
+                    query_count,
+                    params,
+                    &filter,
+                )
+            }
+            .unwrap();
+            assert_eq!(ids, vec![row as i64; query_count]);
+            let live = allocator.live.load(Ordering::SeqCst);
+            assert!(live <= BUDGET, "retained {live} host bytes after rerank");
+            reader.search_stats().read_calls
+        };
+        for i in 0..31 {
+            search(i * 97);
+        }
+        assert_eq!(search(30 * 97), 0, "reuse the most recent cached window");
+        assert!(
+            search(0) > 0,
+            "reload the window evicted from the shared cache"
+        );
+        assert!(reader.read_plan().unwrap().raw_vector_cache_bytes < raw_before_lookup);
+        drop(reader);
+        assert_eq!(allocator.live.load(Ordering::SeqCst), 0);
+    }
 }
 
 fn pq_table_is_built_only_in_admitted_host_storage() {
@@ -223,7 +309,6 @@ fn pq_transpose_uses_the_host() {
 }
 
 fn small_list_budgets_include_backing_arcs() {
-    use paimon_vindex_core::index::VectorIndexReaderOptions;
     use paimon_vindex_core::ivfflat::IVFFlatIndex;
     use paimon_vindex_core::ivfflat_io::write_ivfflat_index;
     use paimon_vindex_core::ivfsq::IVFSQIndex;

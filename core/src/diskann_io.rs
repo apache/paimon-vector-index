@@ -861,19 +861,25 @@ impl SharedWindowCache {
     ) -> io::Result<WindowPublication> {
         // Run the host callback outside the shard lock. Return the same buffer
         // to the query so an admitted window has only one backing allocation.
-        let admitted = self.allocator.is_none()
-            || Arc::make_mut(&mut payload)
-                .retain_with(&self.allocator)
-                .is_ok();
         let shard = self.shard(offset);
+        let host_managed = self.allocator.is_some();
+        let admitted = !host_managed
+            || (payload.len().saturating_add(overhead_bytes)
+                <= shard.capacity_bytes.load(AtomicOrdering::Relaxed)
+                && Arc::make_mut(&mut payload)
+                    .retain_with(&self.allocator)
+                    .is_ok());
         let mut discarded = Vec::new();
         let (mut state, metrics) = Self::lock_state(shard)?;
         state.loading.remove(&offset);
-        if !admitted {
+        // The budget may have shrunk during the callback. An oversized window
+        // can still serve the query without evicting otherwise usable pages.
+        let capacity_bytes = shard.capacity_bytes.load(AtomicOrdering::Relaxed);
+        let retained_bytes = payload.capacity().saturating_add(overhead_bytes);
+        if !admitted || (host_managed && retained_bytes > capacity_bytes) {
             shard.waiters.notify_all();
             return Ok((0, metrics, payload));
         }
-        let retained_bytes = payload.capacity().saturating_add(overhead_bytes);
         if let Some(previous) = state.entries.insert(
             offset,
             SharedWindowCacheEntry {
@@ -887,7 +893,6 @@ impl SharedWindowCache {
         state.retained_bytes = state.retained_bytes.saturating_add(retained_bytes);
         state.recency.touch(offset);
         let mut evictions = 0usize;
-        let capacity_bytes = shard.capacity_bytes.load(AtomicOrdering::Relaxed);
         while state.retained_bytes > capacity_bytes {
             let Some(oldest) = state.recency.pop_oldest() else {
                 break;
@@ -4026,6 +4031,93 @@ mod tests {
         drop(cache);
         assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 4096);
         drop(query);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_cache_skips_windows_that_cannot_fit() {
+        let allocator = Arc::new(AdmissionAllocator::default());
+        let cache = SharedWindowCache::with_allocator(4096, Some(allocator.clone()));
+        cache.lookup_or_reserve(0, 4096).unwrap();
+        cache.publish(0, Arc::new(vec![5; 4096].into())).unwrap();
+
+        assert!(matches!(
+            cache.lookup_or_reserve(4096, 4096).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        let (evictions, _, query) = cache
+            .publish_with_overhead(4096, Arc::new(vec![6; 4096].into()), 1)
+            .unwrap();
+        assert_eq!(evictions, 0);
+        assert!(!query.is_host_allocated());
+        assert_eq!(query[0], 6);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 4096);
+        assert!(matches!(
+            cache.lookup_or_reserve(0, 4096).unwrap().0,
+            SharedWindowCacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup_or_reserve(4096, 4096).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        cache.cancel(&[4096]).unwrap();
+        drop(cache);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_batch_workers_release_windows_evicted_from_the_shared_cache() {
+        let bytes = admission_fixture();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = DiskAnnIndexReader::open(RecordingReader {
+            inner: Cursor::new(bytes),
+            reads: reads.clone(),
+        })
+        .unwrap();
+        let allocator = Arc::new(AdmissionAllocator::default());
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        reader.optimize_for_search().unwrap();
+        let graph_live = allocator.live.load(AtomicOrdering::SeqCst);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let queries = [0.0; 16];
+        let expected = pool
+            .install(|| reader.search_batch(&queries, 1, 32))
+            .unwrap();
+        assert_eq!(reader.last_search_stats().parallel_session_queries, 2);
+        assert!(allocator.live.load(AtomicOrdering::SeqCst) > graph_live);
+        // A warm reader must still share admitted pages across its workers.
+        reads.lock().unwrap().clear();
+        assert_eq!(
+            pool.install(|| reader.search_batch(&queries, 1, 32))
+                .unwrap(),
+            expected
+        );
+        assert!(reads.lock().unwrap().is_empty());
+
+        let live = allocator.live.load(AtomicOrdering::SeqCst);
+        reader
+            .raw_vector_cache()
+            .unwrap()
+            .set_total_capacity(0)
+            .unwrap();
+        assert_eq!(
+            live - allocator.live.load(AtomicOrdering::SeqCst),
+            reader.header.sections.vectors.length as usize,
+            "idle workers must relinquish their references to the evicted page"
+        );
+        assert_eq!(
+            pool.install(|| reader.search_batch(&queries, 1, 32))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            live - allocator.live.load(AtomicOrdering::SeqCst),
+            reader.header.sections.vectors.length as usize
+        );
+        drop(reader);
         assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
     }
 

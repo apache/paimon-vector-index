@@ -573,6 +573,7 @@ impl VectorWindowCache {
         self.recency.touch(offset);
     }
 
+    #[cfg(test)]
     fn remove(&mut self, offset: u64) -> Option<WindowPayload> {
         let payload = self.entries.remove(&offset)?;
         self.retained_capacity = self.retained_capacity.saturating_sub(payload.capacity());
@@ -587,21 +588,24 @@ impl VectorWindowCache {
         }
     }
 
-    fn finish_rerank(&mut self, windows: &[ReadWindow], host_managed: bool) {
+    fn finish_rerank(
+        &mut self,
+        windows: &[ReadWindow],
+        window_buffers: &mut WindowBufferPool,
+        retained_capacity: Option<usize>,
+    ) -> usize {
+        let Some(capacity) = retained_capacity else {
+            // A host-backed page can outlive shared eviction while a query uses
+            // it. Release the query's reference after scoring so the shared
+            // cache owns the only retained references across queries.
+            self.recycle(window_buffers);
+            return 0;
+        };
         for window in windows {
-            // Host refusals and reads that timed out waiting for another loader
-            // can serve this rerank, but cannot become unaccounted cache hits.
-            if host_managed
-                && !matches!(
-                    self.entries.get(&window.offset),
-                    Some(WindowPayload::Shared(data)) if data.is_host_allocated()
-                )
-            {
-                self.remove(window.offset);
-            } else {
-                self.recency.touch(window.offset);
-            }
+            debug_assert!(self.entries.contains_key(&window.offset));
+            self.recency.touch(window.offset);
         }
+        self.trim(window_buffers, capacity)
     }
 
     fn trim(&mut self, window_buffers: &mut WindowBufferPool, capacity_limit: usize) -> usize {
@@ -2819,16 +2823,14 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             distances.resize(top_k, f32::MAX);
             Ok((ids, distances))
         })();
-        if retain_vector_windows && result.is_ok() {
-            window_cache.finish_rerank(&windows, self.has_host_allocator());
-            let evictions = window_cache.trim(window_buffers, raw_vector_cache_bytes);
-            self.last_search_stats.raw_vector_cache_evictions = self
-                .last_search_stats
-                .raw_vector_cache_evictions
-                .saturating_add(evictions);
-        } else {
-            window_cache.recycle(window_buffers);
-        }
+        let retained_capacity =
+            (retain_vector_windows && result.is_ok() && !self.has_host_allocator())
+                .then_some(raw_vector_cache_bytes);
+        let evictions = window_cache.finish_rerank(&windows, window_buffers, retained_capacity);
+        self.last_search_stats.raw_vector_cache_evictions = self
+            .last_search_stats
+            .raw_vector_cache_evictions
+            .saturating_add(evictions);
         result
     }
 
@@ -3032,7 +3034,8 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         let mut exact_heaps = (0..query_count)
             .map(|_| BinaryHeap::new())
             .collect::<Vec<BinaryHeap<ExactSearchResult>>>();
-        let raw_vector_cache_bytes = self.options().raw_vector_cache_bytes;
+        let retained_capacity =
+            (!self.has_host_allocator()).then_some(self.options().raw_vector_cache_bytes);
         let mut scratch = std::mem::take(&mut self.query_scratch);
         scratch.begin_rerank();
         let result = (|| {
@@ -3134,12 +3137,11 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                         }
                     }
                 }
-                scratch
-                    .vector_windows
-                    .finish_rerank(chunk_windows, self.has_host_allocator());
-                let evictions = scratch
-                    .vector_windows
-                    .trim(&mut scratch.window_buffers, raw_vector_cache_bytes);
+                let evictions = scratch.vector_windows.finish_rerank(
+                    chunk_windows,
+                    &mut scratch.window_buffers,
+                    retained_capacity,
+                );
                 self.last_search_stats.raw_vector_cache_evictions = self
                     .last_search_stats
                     .raw_vector_cache_evictions
