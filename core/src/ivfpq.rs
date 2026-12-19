@@ -3208,7 +3208,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                     transposed_codes: reader.transposed_codes,
                     pq: &metadata.pq,
                     quantizer_centroids: &metadata.quantizer_centroids,
-                    precomputed_table: precomputed_table,
+                    precomputed_table,
                 };
                 let mut heap = TopKHeap::new(k);
                 let mut scratch = ReaderScanScratch::default();

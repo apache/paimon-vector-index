@@ -2001,7 +2001,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
     }
 
     fn prepare_unfiltered_search(&mut self) -> io::Result<()> {
-        if self.is_shared() {
+        if self.has_concurrent_searcher() {
             // Take the nonblocking warm-up path even if the owner is gone.
             self.prepare_for_query()
         } else {
@@ -2206,7 +2206,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 &mut scratch.window_buffers,
             )
         })();
-        scratch.finish_rerank(self.is_shared() || result.is_err());
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -2970,7 +2970,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 )
             }
         };
-        scratch.finish_rerank(self.is_shared() || result.is_err());
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -3176,7 +3176,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             }
             Ok((ids, distances))
         })();
-        scratch.finish_rerank(self.is_shared() || result.is_err());
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -8606,12 +8606,12 @@ mod tests {
                 VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(42_777))
                     .unwrap();
             let searcher = if share_first {
-                let searcher = reader.shared_searcher().unwrap().unwrap();
+                let searcher = reader.concurrent_searcher().unwrap().unwrap();
                 reader.optimize_for_search().unwrap();
                 searcher
             } else {
                 reader.optimize_for_search().unwrap();
-                reader.shared_searcher().unwrap().unwrap()
+                reader.concurrent_searcher().unwrap().unwrap()
             };
             let plan = reader.read_plan().unwrap();
             assert_eq!(plan.adjacency_preload_bytes, DISKANN_PAGE_SIZE as usize);
@@ -8670,8 +8670,8 @@ mod tests {
         let mut reader =
             VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
                 .unwrap();
-        let a = reader.shared_searcher().unwrap().unwrap();
-        let b = reader.shared_searcher().unwrap().unwrap();
+        let a = reader.concurrent_searcher().unwrap().unwrap();
+        let b = reader.concurrent_searcher().unwrap().unwrap();
         let cold = reader.read_plan().unwrap();
         assert!(cold.graph_beam_width > 1);
         let queries = || {
@@ -8705,7 +8705,7 @@ mod tests {
         let warm = reader.read_plan().unwrap();
         assert!(warm.adjacency_preload_bytes > 0);
         assert_eq!(warm.graph_beam_width, cold.graph_beam_width);
-        let late = reader.shared_searcher().unwrap().unwrap();
+        let late = reader.concurrent_searcher().unwrap().unwrap();
         for ((q, p), expected) in queries().zip(before) {
             assert_eq!(a.search(q, p, None).unwrap(), expected);
             assert_eq!(reader.search(q, p).unwrap(), expected);
@@ -8727,7 +8727,7 @@ mod tests {
         let mut reader =
             VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
                 .unwrap();
-        let searcher = reader.shared_searcher().unwrap().unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
         let query = || {
             searcher
                 .search(&data[..8], VectorSearchParams::with_l_search(1, 200), None)
@@ -8791,7 +8791,7 @@ mod tests {
         }
         parent.batch_workers.push(worker);
 
-        let searcher = reader.shared_searcher().unwrap().unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
         let VectorIndexReader::DiskAnn(parent) = &mut reader else {
             unreachable!()
         };
@@ -8833,7 +8833,7 @@ mod tests {
         let mut reader =
             VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
                 .unwrap();
-        let searcher = reader.shared_searcher().unwrap().unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
         let prefix_reads = || {
             reads
                 .lock()

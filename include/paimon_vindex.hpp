@@ -643,20 +643,20 @@ struct MemoryAllocatorContext {
 // Retains the input callbacks and native shared data, including after Reader
 // eviction. Calls can run concurrently; query scratch and result buffers belong
 // to each call.
-class SharedSearcher {
+class ConcurrentSearcher {
  public:
-    SharedSearcher(const SharedSearcher&) = delete;
-    SharedSearcher& operator=(const SharedSearcher&) = delete;
+    ConcurrentSearcher(const ConcurrentSearcher&) = delete;
+    ConcurrentSearcher& operator=(const ConcurrentSearcher&) = delete;
     SearchResult search(const float* query, SearchParams params, const uint8_t* filter = nullptr,
                         size_t filter_len = 0) const {
         if (detail::NativeCallbackScope::active_for(input_.get())) {
-            throw Error("reentrant shared search from an input callback is not allowed");
+            throw Error("reentrant concurrent search from an input callback is not allowed");
         }
         SearchResult result;
         result.ids.resize(params.top_k);
         result.distances.resize(params.top_k);
         auto raw_params = params.to_ffi_ex();
-        check(paimon_vindex_shared_searcher_search_ex(handle_.get(), query, &raw_params, filter,
+        check(paimon_vindex_concurrent_searcher_search_ex(handle_.get(), query, &raw_params, filter,
                                                       filter_len, result.ids.data(),
                                                       result.distances.data(), params.top_k));
         return result;
@@ -664,9 +664,9 @@ class SharedSearcher {
 
  private:
     friend class Reader;
-    using Handle = std::unique_ptr<PaimonVindexSharedSearcherHandle,
-                                   decltype(&paimon_vindex_shared_searcher_free)>;
-    SharedSearcher(Handle handle, std::shared_ptr<InputFile> input)
+    using Handle = std::unique_ptr<PaimonVindexConcurrentSearcherHandle,
+                                   decltype(&paimon_vindex_concurrent_searcher_free)>;
+    ConcurrentSearcher(Handle handle, std::shared_ptr<InputFile> input)
         : input_(std::move(input)), handle_(std::move(handle)) {}
     // Destroy the native handle before releasing the callback context.
     std::shared_ptr<InputFile> input_;
@@ -734,8 +734,8 @@ public:
         return *this;
     }
 
-    // Install before first search. Callbacks must be thread-safe; free must not
-    // throw. The reader keeps both callbacks alive until the last buffer is freed.
+    // Install before searching or creating a concurrent searcher. Callbacks must
+    // be thread-safe and free must not throw. They stay alive until the last buffer is freed.
     void set_memory_allocator(std::function<void*(size_t, size_t)> allocate,
                               std::function<void(void*, size_t, size_t)> free) {
         if (!allocate || !free) throw Error("memory allocator callbacks are required");
@@ -927,13 +927,13 @@ public:
 
     // Initialization remains exclusive. The returned handle is independent of
     // this mutable reader. The input must support concurrent positional reads.
-    std::shared_ptr<SharedSearcher> shared_searcher() {
+    std::shared_ptr<ConcurrentSearcher> concurrent_searcher() {
         auto op = acquire();
-        PaimonVindexSharedSearcherHandle* raw = nullptr;
-        check(paimon_vindex_reader_shared_searcher(op.state->handle, &raw));
+        PaimonVindexConcurrentSearcherHandle* raw = nullptr;
+        check(paimon_vindex_reader_concurrent_searcher(op.state->handle, &raw));
         if (!raw) return nullptr;
-        SharedSearcher::Handle owner(raw, &paimon_vindex_shared_searcher_free);
-        return std::shared_ptr<SharedSearcher>(new SharedSearcher(std::move(owner), op.state->input));
+        ConcurrentSearcher::Handle owner(raw, &paimon_vindex_concurrent_searcher_free);
+        return std::shared_ptr<ConcurrentSearcher>(new ConcurrentSearcher(std::move(owner), op.state->input));
     }
 
     SearchResult search(const float* query, SearchParams params) {

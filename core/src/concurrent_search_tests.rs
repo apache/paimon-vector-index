@@ -121,7 +121,7 @@ fn shared_all_algorithms_metrics_filters_and_reader_lifetime() {
             let filtered = reference
                 .search_with_roaring_filter(&query, params, &filter)
                 .unwrap();
-            let searcher = reader.shared_searcher().unwrap().expect(kind);
+            let searcher = reader.concurrent_searcher().unwrap().expect(kind);
             assert_scores_equal(&searcher.search(&query, params, None).unwrap(), &expected);
             assert_scores_equal(
                 &searcher.search(&query, params, Some(&filter)).unwrap(),
@@ -164,7 +164,7 @@ fn shared_ivf_small_budget_streams_and_validates_parameters() {
             VectorIndexReaderOptions::new(1),
         )
         .unwrap();
-        let searcher = reader.shared_searcher().unwrap().unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
         let params = VectorSearchParams::new(300, 4);
         let result = searcher.search(&query, params, None).unwrap();
         let count = reads.load(Ordering::Relaxed);
@@ -190,7 +190,7 @@ fn batch_options_do_not_change_single_query_scoring() {
         VectorIndexReaderOptions::new(8 * 1024 * 1024),
     )
     .unwrap();
-    let searcher = reader.shared_searcher().unwrap().unwrap();
+    let searcher = reader.concurrent_searcher().unwrap().unwrap();
     let bitmap: roaring::RoaringTreemap = (100..868).collect();
     let mut filter = Vec::new();
     bitmap.serialize_into(&mut filter).unwrap();
@@ -245,7 +245,7 @@ fn sharing_pq_preserves_residual_l2_top_one_and_ties() {
                 reader.optimize_for_search().unwrap();
             }
             let expected = reader.search(&query, params).unwrap();
-            let shared = reader.shared_searcher().unwrap().unwrap();
+            let shared = reader.concurrent_searcher().unwrap().unwrap();
             let mut mask = Vec::new();
             roaring::RoaringTreemap::from_iter([1u64, 2])
                 .serialize_into(&mut mask)
@@ -286,7 +286,7 @@ fn shared_calls_do_not_reset_reader_observations() {
         } else {
             VectorSearchParams::new(3, 1)
         };
-        let shared = reader.shared_searcher().unwrap().unwrap();
+        let shared = reader.concurrent_searcher().unwrap().unwrap();
         reader.search_batch(&query.repeat(2), 2, params).unwrap();
         let stats = reader.search_stats();
         assert_eq!(stats.query_count, 2);
@@ -313,7 +313,7 @@ fn sharing_reuses_probed_lists_without_loading_the_rest() {
         let params = VectorSearchParams::new(1, 1);
         let expected = reader.search(&query, params).unwrap();
         let before = reads.load(Ordering::Relaxed);
-        let shared = reader.shared_searcher().unwrap().unwrap();
+        let shared = reader.concurrent_searcher().unwrap().unwrap();
         assert_eq!(reads.load(Ordering::Relaxed), before);
         assert_eq!(shared.search(&query, params, None).unwrap(), expected);
         assert_eq!(reads.load(Ordering::Relaxed), before);
@@ -348,12 +348,12 @@ fn input_with_non_cloneable_children_falls_back_at_creation() {
     .unwrap();
     let params = VectorSearchParams::new(3, 1);
     let expected = reader.search(&query, params).unwrap();
-    assert!(reader.shared_searcher().unwrap().is_none());
+    assert!(reader.concurrent_searcher().unwrap().is_none());
     assert_eq!(reader.search(&query, params).unwrap(), expected);
 }
 
 #[test]
-fn clone_callback_can_reenter_the_shared_searcher() {
+fn clone_callback_can_reenter_the_concurrent_searcher() {
     type Hook = Arc<std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>>;
     #[derive(Clone)]
     struct Reentrant {
@@ -382,7 +382,7 @@ fn clone_callback_can_reenter_the_shared_searcher() {
         hook: hook.clone(),
     })
     .unwrap();
-    let shared = Arc::new(reader.shared_searcher().unwrap().unwrap());
+    let shared = Arc::new(reader.concurrent_searcher().unwrap().unwrap());
     let params = VectorSearchParams::with_l_search(3, 32);
     let expected = reader.search(&query, params).unwrap();
     let nested = shared.clone();
@@ -450,7 +450,7 @@ fn mutable_reader_keeps_owned_quantizer_and_list_apis() {
     let snapshot = pq.pq.clone();
     pq.ensure_loaded().unwrap();
     assert_eq!(snapshot.d(), pq.pq.d());
-    let shared = reader.shared_searcher().unwrap().unwrap();
+    let shared = reader.concurrent_searcher().unwrap().unwrap();
     let params = VectorSearchParams::new(3, 1);
     let before = shared.search(&query, params, None).unwrap();
     let VectorIndexReader::IvfPq(pq) = &mut reader else {

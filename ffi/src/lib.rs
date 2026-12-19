@@ -25,8 +25,8 @@ mod range_tests;
 
 use paimon_vindex_core::distance::MetricType;
 use paimon_vindex_core::index::{
-    IvfPqBatchTableReuseMode, SearchWidth, VectorIndexConfig, VectorIndexMetadata,
-    VectorIndexReadPlan, VectorIndexReader, VectorIndexReaderOptions, VectorIndexSharedSearcher,
+    IvfPqBatchTableReuseMode, SearchWidth, VectorIndexConcurrentSearcher, VectorIndexConfig,
+    VectorIndexMetadata, VectorIndexReadPlan, VectorIndexReader, VectorIndexReaderOptions,
     VectorIndexTrainer, VectorIndexTraining, VectorIndexWriter, VectorSearchParams,
     DEFAULT_IVFPQ_BATCH_TABLE_REUSE_MAX_BYTES,
 };
@@ -1530,17 +1530,17 @@ pub unsafe extern "C" fn paimon_vindex_reader_search_batch_with_roaring_filter_v
 
 /// Shared searcher with independent per-query scratch. The input callback/context
 /// must remain valid until this handle and all in-flight calls have been released.
-pub struct PaimonVindexSharedSearcherHandle {
-    inner: VectorIndexSharedSearcher<FfiInputFile>,
+pub struct PaimonVindexConcurrentSearcherHandle {
+    inner: VectorIndexConcurrentSearcher<FfiInputFile>,
 }
 
 /// Exclusive access to the reader is required during initialization. Null output
-/// means the input cannot provide a shared searcher. The callbacks must
+/// means the input cannot provide a concurrent searcher. The callbacks must
 /// support concurrent reads and outlive the searcher and all active calls.
 #[no_mangle]
-pub unsafe extern "C" fn paimon_vindex_reader_shared_searcher(
+pub unsafe extern "C" fn paimon_vindex_reader_concurrent_searcher(
     handle: *mut PaimonVindexReaderHandle,
-    out_searcher: *mut *mut PaimonVindexSharedSearcherHandle,
+    out_searcher: *mut *mut PaimonVindexConcurrentSearcherHandle,
 ) -> c_int {
     ffi_status(|| {
         if out_searcher.is_null() {
@@ -1552,11 +1552,12 @@ pub unsafe extern "C" fn paimon_vindex_reader_shared_searcher(
         let reader = unsafe { reader_mut(handle) }?;
         if let Some(inner) = reader
             .inner
-            .shared_searcher()
-            .map_err(|e| format!("shared_searcher: {e}"))?
+            .concurrent_searcher()
+            .map_err(|e| format!("concurrent_searcher: {e}"))?
         {
             unsafe {
-                *out_searcher = Box::into_raw(Box::new(PaimonVindexSharedSearcherHandle { inner }));
+                *out_searcher =
+                    Box::into_raw(Box::new(PaimonVindexConcurrentSearcherHandle { inner }));
             }
         }
         Ok(())
@@ -1566,8 +1567,8 @@ pub unsafe extern "C" fn paimon_vindex_reader_shared_searcher(
 /// Concurrent calls are allowed with separate output buffers. A null filter with
 /// length zero means unfiltered search. Otherwise supply a serialized RoaringTreemap.
 #[no_mangle]
-pub unsafe extern "C" fn paimon_vindex_shared_searcher_search_ex(
-    handle: *const PaimonVindexSharedSearcherHandle,
+pub unsafe extern "C" fn paimon_vindex_concurrent_searcher_search_ex(
+    handle: *const PaimonVindexConcurrentSearcherHandle,
     query: *const f32,
     params: *const PaimonVindexSearchParamsEx,
     filter: *const u8,
@@ -1578,7 +1579,7 @@ pub unsafe extern "C" fn paimon_vindex_shared_searcher_search_ex(
 ) -> c_int {
     ffi_status(|| {
         let handle = unsafe { handle.as_ref() }
-            .ok_or_else(|| "shared searcher pointer is null".to_string())?;
+            .ok_or_else(|| "concurrent searcher pointer is null".to_string())?;
         let query = unsafe { const_slice(query, handle.inner.dimension(), "query") }?;
         let params = unsafe { search_params_ex_from_ffi(params) }?;
         let filter = if filter.is_null() && filter_len == 0 {
@@ -1589,7 +1590,7 @@ pub unsafe extern "C" fn paimon_vindex_shared_searcher_search_ex(
         let (ids, distances) = handle
             .inner
             .search(query, params, filter)
-            .map_err(|e| format!("shared_search: {e}"))?;
+            .map_err(|e| format!("concurrent_search: {e}"))?;
         copy_search_result(
             &ids,
             &distances,
@@ -1603,8 +1604,8 @@ pub unsafe extern "C" fn paimon_vindex_shared_searcher_search_ex(
 
 /// Free only after all concurrent calls have finished. Null is accepted.
 #[no_mangle]
-pub unsafe extern "C" fn paimon_vindex_shared_searcher_free(
-    handle: *mut PaimonVindexSharedSearcherHandle,
+pub unsafe extern "C" fn paimon_vindex_concurrent_searcher_free(
+    handle: *mut PaimonVindexConcurrentSearcherHandle,
 ) {
     if !handle.is_null() {
         drop(unsafe { Box::from_raw(handle) });
@@ -1731,13 +1732,13 @@ mod tests {
     }
 
     #[test]
-    fn ffi_shared_searcher_concurrent_search_outlives_reader() {
+    fn ffi_concurrent_searcher_concurrent_search_outlives_reader() {
         let mut state = shared_search_fixture();
         let mut searcher = ptr::null_mut();
         let reader = unsafe { open_shared_search_fixture(&mut state, 1024 * 1024) };
         assert!(!reader.is_null());
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, &mut searcher) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, &mut searcher) },
             0
         );
         assert!(!searcher.is_null());
@@ -1755,7 +1756,7 @@ mod tests {
                         let params = shared_search_params();
                         assert_eq!(
                             unsafe {
-                                paimon_vindex_shared_searcher_search_ex(
+                                paimon_vindex_concurrent_searcher_search_ex(
                                     shared,
                                     [1.0, 0.0].as_ptr(),
                                     &params,
@@ -1776,26 +1777,26 @@ mod tests {
             }
         });
         unsafe {
-            paimon_vindex_shared_searcher_free(searcher);
+            paimon_vindex_concurrent_searcher_free(searcher);
         }
         drop(state);
     }
 
     #[test]
-    fn ffi_shared_searcher_validates_buffers_and_filters() {
+    fn ffi_concurrent_searcher_validates_buffers_and_filters() {
         let mut state = shared_search_fixture();
         let reader = unsafe { open_shared_search_fixture(&mut state, 1024 * 1024) };
         let mut shared = ptr::null_mut();
         assert_ne!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, ptr::null_mut()) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, ptr::null_mut()) },
             0
         );
         assert_ne!(
-            unsafe { paimon_vindex_reader_shared_searcher(ptr::null_mut(), &mut shared) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(ptr::null_mut(), &mut shared) },
             0
         );
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, &mut shared) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, &mut shared) },
             0
         );
         assert!(!shared.is_null());
@@ -1807,7 +1808,7 @@ mod tests {
         let mut distances = [0.0; 4];
         assert_eq!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     shared,
                     query.as_ptr(),
                     &params,
@@ -1823,7 +1824,7 @@ mod tests {
         assert_eq!(ids[3], -1);
         assert_ne!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     shared,
                     query.as_ptr(),
                     &params,
@@ -1838,7 +1839,7 @@ mod tests {
         );
         assert_ne!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     shared,
                     query.as_ptr(),
                     &params,
@@ -1853,7 +1854,7 @@ mod tests {
         );
         assert_ne!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     shared,
                     query.as_ptr(),
                     ptr::null(),
@@ -1867,29 +1868,29 @@ mod tests {
             0
         );
         unsafe {
-            paimon_vindex_shared_searcher_free(shared);
-            paimon_vindex_shared_searcher_free(ptr::null_mut());
+            paimon_vindex_concurrent_searcher_free(shared);
+            paimon_vindex_concurrent_searcher_free(ptr::null_mut());
         }
     }
 
     #[test]
-    fn ffi_shared_searcher_small_budget_and_pointer_validation() {
+    fn ffi_concurrent_searcher_small_budget_and_pointer_validation() {
         let mut state = shared_search_fixture();
         let reader = unsafe { open_shared_search_fixture(&mut state, 1) };
         assert!(!reader.is_null());
         let mut searcher = ptr::null_mut();
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, &mut searcher) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, &mut searcher) },
             0
         );
         assert!(!searcher.is_null());
-        unsafe { paimon_vindex_shared_searcher_free(searcher) };
+        unsafe { paimon_vindex_concurrent_searcher_free(searcher) };
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, ptr::null_mut()) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, ptr::null_mut()) },
             -1
         );
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(ptr::null_mut(), &mut searcher) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(ptr::null_mut(), &mut searcher) },
             -1
         );
         unsafe {
@@ -1897,7 +1898,7 @@ mod tests {
         }
         let reader = unsafe { open_shared_search_fixture(&mut state, 1024 * 1024) };
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, &mut searcher) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, &mut searcher) },
             0
         );
         let mut ids = [0; 3];
@@ -1907,7 +1908,7 @@ mod tests {
         for (query, capacity) in [(ptr::null(), 3), (valid_query.as_ptr(), 2)] {
             assert_eq!(
                 unsafe {
-                    paimon_vindex_shared_searcher_search_ex(
+                    paimon_vindex_concurrent_searcher_search_ex(
                         searcher,
                         query,
                         &params,
@@ -1923,7 +1924,7 @@ mod tests {
         }
         assert_eq!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     searcher,
                     [f32::NAN, 0.0].as_ptr(),
                     &params,
@@ -1938,7 +1939,7 @@ mod tests {
         );
         assert_eq!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     searcher,
                     [1.0, 0.0].as_ptr(),
                     &params,
@@ -1953,8 +1954,8 @@ mod tests {
         );
         unsafe {
             paimon_vindex_reader_free(reader);
-            paimon_vindex_shared_searcher_free(searcher);
-            paimon_vindex_shared_searcher_free(ptr::null_mut());
+            paimon_vindex_concurrent_searcher_free(searcher);
+            paimon_vindex_concurrent_searcher_free(ptr::null_mut());
         }
     }
 
@@ -2258,12 +2259,12 @@ mod tests {
         assert_eq!(params.max_initial_filter_expansion_factor, Some(2));
     }
     #[test]
-    fn ffi_shared_searcher_preserves_underfull_single_query_padding() {
+    fn ffi_concurrent_searcher_preserves_underfull_single_query_padding() {
         let mut state = shared_search_fixture();
         let reader = unsafe { open_shared_search_fixture(&mut state, 1024 * 1024) };
         let mut searcher = ptr::null_mut();
         assert_eq!(
-            unsafe { paimon_vindex_reader_shared_searcher(reader, &mut searcher) },
+            unsafe { paimon_vindex_reader_concurrent_searcher(reader, &mut searcher) },
             0
         );
         assert!(!searcher.is_null());
@@ -2273,7 +2274,7 @@ mod tests {
         let mut distances = [0.0; 5];
         assert_eq!(
             unsafe {
-                paimon_vindex_shared_searcher_search_ex(
+                paimon_vindex_concurrent_searcher_search_ex(
                     searcher,
                     [1.0, 0.0].as_ptr(),
                     &params,
@@ -2289,7 +2290,7 @@ mod tests {
         assert_eq!(ids, [10, 30, 20, -1, -1]);
         assert_eq!(distances[3..], [f32::MAX, f32::MAX]);
         unsafe {
-            paimon_vindex_shared_searcher_free(searcher);
+            paimon_vindex_concurrent_searcher_free(searcher);
             paimon_vindex_reader_free(reader);
         }
     }

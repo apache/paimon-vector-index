@@ -1881,7 +1881,8 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
     }
 
-    /// Install a host allocator once, after open and before warm-up or search.
+    /// Install a host allocator once, after open and before warm-up, search,
+    /// or concurrent searcher creation.
     /// This covers retained reader buffers. Query scratch and public owned
     /// vectors continue to use Rust allocation. No data is read by this call.
     pub fn set_memory_allocator(
@@ -1951,10 +1952,11 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
     }
 
-    /// Snapshot the search metadata and share the existing bounded caches.
-    /// Only inputs which support independent positional readers can be shared.
-    /// The normal mutable reader remains usable, even when this returns None.
-    pub fn shared_searcher(&mut self) -> io::Result<Option<VectorIndexSharedSearcher<R>>> {
+    /// Create a Top-K searcher for concurrent callers. Each query uses its own
+    /// positional input and scratch space. Across threads, the input must be
+    /// `Sync` and supply independent handles through `try_clone_reader`.
+    /// Returns `None` when the input cannot fork. The mutable reader stays usable.
+    pub fn concurrent_searcher(&mut self) -> io::Result<Option<VectorIndexConcurrentSearcher<R>>> {
         match self {
             Self::IvfFlat(r) => r.ensure_loaded()?,
             Self::IvfSq(r) => r.ensure_loaded()?,
@@ -1971,12 +1973,30 @@ impl<R: SeekRead> VectorIndexReader<R> {
         if template.fork_for_search()?.is_none() {
             return Ok(None);
         }
-        if let (Self::DiskAnn(reader), Self::DiskAnn(fork)) = (self, &mut template) {
-            let policy = reader.use_resident_traversal();
-            reader.enable_shared_search(policy);
-            fork.enable_shared_search(policy);
+        match (self, &mut template) {
+            (Self::IvfFlat(reader), Self::IvfFlat(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::IvfSq(reader), Self::IvfSq(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::IvfPq(reader), Self::IvfPq(fork)) => {
+                reader
+                    .reader
+                    .inner
+                    .share_preload_with(&mut fork.reader.inner);
+            }
+            (Self::IvfRq(reader), Self::IvfRq(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::DiskAnn(reader), Self::DiskAnn(fork)) => {
+                let policy = reader.use_resident_traversal();
+                reader.enable_concurrent_search(policy)?;
+                fork.enable_concurrent_search(policy)?;
+            }
+            _ => unreachable!("a fork has the same index type"),
         }
-        Ok(Some(VectorIndexSharedSearcher { template }))
+        Ok(Some(VectorIndexConcurrentSearcher { template }))
     }
 
     fn fork_for_search(&self) -> io::Result<Option<Self>> {
@@ -3119,11 +3139,11 @@ fn validate_finite_values(values: &[f32], len: usize, value_name: &str) -> io::R
 
 /// Concurrent Top-K with query-local I/O, statistics and scratch space.
 /// Share across threads when the input adapter also implements Sync.
-pub struct VectorIndexSharedSearcher<R: SeekRead> {
+pub struct VectorIndexConcurrentSearcher<R: SeekRead> {
     template: VectorIndexReader<R>,
 }
 
-impl<R: SeekRead> VectorIndexSharedSearcher<R> {
+impl<R: SeekRead> VectorIndexConcurrentSearcher<R> {
     pub fn dimension(&self) -> usize {
         self.template.dimension()
     }

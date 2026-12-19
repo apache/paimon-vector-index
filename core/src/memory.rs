@@ -16,7 +16,14 @@
 // under the License.
 
 use std::ptr::NonNull;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+pub(crate) const fn shared_mutex_bytes<T>() -> usize {
+    // The standard mutex on Apple platforms allocates its pthread mutex
+    // on first use, separately from the Arc and inline state.
+    let backing = if cfg!(target_vendor = "apple") { 64 } else { 0 };
+    size_of::<Mutex<T>>() + 2 * size_of::<usize>() + backing
+}
 
 /// Host allocator for retained index data. Implementations must be thread-safe.
 /// On rejection return None. Optional caches fall back to streaming.

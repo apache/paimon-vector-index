@@ -131,7 +131,7 @@
         <section class="article-section" id="host-allocation">
           <h2>Host allocation</h2>
           <p>Install a <code>MemoryAllocator</code> with <code>VectorIndexReader::set_memory_allocator</code>
-            immediately after opening a reader, before preparing or searching it. The C and C++ entry
+            immediately after opening a reader, before preparing it, searching it, or creating a concurrent searcher. The C and C++ entry
             points are <code>paimon_vindex_reader_set_memory_allocator</code> and
             <code>Reader::set_memory_allocator</code>. Installation is optional and can succeed only once.</p>
           <p>The allocator supplies retained IVF-FLAT payloads, SQ codes, PQ codebooks and precomputed
@@ -152,9 +152,9 @@
 
         <section class="article-section" id="concurrent-search">
           <h2>Concurrent Top-K search</h2>
-          <p>Call <code>VectorIndexReader::shared_searcher()</code> in Rust or <code>Reader::shared_searcher()</code> in C++ while the reader is idle. The searcher shares index metadata and existing caches. IVF posting lists are read on demand under the same cache policy, even with a small memory budget. Each query has independent input, scratch space and statistics. IVF-PQ uses the reader's single-query scoring mode at creation.</p>
+          <p>Call <code>VectorIndexReader::concurrent_searcher()</code> in Rust or <code>Reader::concurrent_searcher()</code> in C++ while the reader is idle. Multiple threads can then call the same searcher at once. Each call uses its own positional input handle and scratch space. The reader and its searchers use the same index metadata and cache budget. A successful IVF <code>preload()</code> makes the posting lists available to existing searchers and resizes their decoded-list cache. IVF-PQ uses the reader's single-query scoring mode at searcher creation.</p>
           <p>The Rust input and the template it creates must both support <code>SeekRead::try_clone_reader</code>. Creation checks both and returns <code>None</code> if either cannot provide independent positional readers. Sharing across threads also requires <code>Sync</code>. The original reader remains usable for serial, batch and range queries.</p>
-          <p>DiskANN shares its adjacency prefix and cache budget across the original reader and all searchers. The first successful share fixes the graph traversal policy for this reader and its searchers. An unfiltered or broad graph query can populate the prefix without changing the search beam. To select the fully resident policy, preload the entire graph before sharing. Sparse lookups alone do not preload it.</p>
+          <p>DiskANN shares its adjacency prefix and charges page-cache bookkeeping to the reader budget for concurrent use. Creating the first searcher fixes the graph traversal policy for this reader and its searchers. An unfiltered or broad graph query can populate the prefix while preserving the search beam. Call <code>optimize_for_search()</code> before creating the first searcher to select the fully resident policy when the graph fits. Sparse lookups read only the needed vector data.</p>
           <h3>Rust source migration for low-level IVF readers</h3>
           <p>This is a source-breaking change for callers that borrow multiple metadata fields through the reader or move an owned field out of it, even before sharing. IVF-FLAT, IVF-PQ, IVF-SQ and IVF-RQ now expose metadata through <code>Deref</code> and <code>DerefMut</code>. Each mutable dereference borrows the entire reader. Borrow the metadata once with <code>metadata_mut()</code> and split the borrow on that value. Single-field access and the C and C++ signatures are unchanged.</p>
           <pre><code class="language-rust">// PQ
@@ -170,8 +170,8 @@ let m = sq.metadata_mut();
 if let Some(first) = m.list_sqs.first_mut() {
     std::mem::swap(&amp;mut m.sq, first);
 }</code></pre>
-          <p>The first mutable access while a searcher shares the metadata makes a private copy. Existing searchers retain their snapshot. To move out a vector when retiring a reader, use <code>std::mem::take(&amp;mut reader.metadata_mut().list_offsets)</code>. Restore valid metadata before using the reader again.</p>
-          <p>In C, create a searcher with <code>paimon_vindex_reader_shared_searcher</code>, call <code>paimon_vindex_shared_searcher_search_ex</code> with separate output buffers and an optional Roaring filter, then call <code>paimon_vindex_shared_searcher_free</code> after all calls finish. Input callbacks must support concurrent reads. The searcher can outlive its reader. Keep the callback context alive for both handles. C++ retains the input automatically.</p>
+          <p>The first mutable access while a searcher shares the metadata makes a private copy. Existing searchers retain their snapshot. To move out a vector when retiring a reader, use <code>std::mem::take(&amp;mut reader.metadata_mut().list_offsets)</code>. Restore valid metadata before using the reader again. Use <code>precomputed_table()</code> to inspect the active IVF-PQ table. Optimization after creating a searcher can store the table separately from shared metadata.</p>
+          <p>In C, create a searcher with <code>paimon_vindex_reader_concurrent_searcher</code>, call <code>paimon_vindex_concurrent_searcher_search_ex</code> with separate output buffers and an optional Roaring filter, then call <code>paimon_vindex_concurrent_searcher_free</code> after all calls finish. Input callbacks must support concurrent reads. The searcher can outlive its reader. Keep the callback context alive for both handles. C++ retains the input automatically.</p>
         </section>
 
         <section class="article-section" id="warmup">

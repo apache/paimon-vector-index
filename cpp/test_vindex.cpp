@@ -918,6 +918,7 @@ static void test_memory_allocator_lifetime_and_denial() {
     const auto query = query_for_center(0.0f);
     const auto params = paimon::vindex::SearchParams(20, kRoundtripNlist);
     paimon::vindex::SearchResult expected;
+    std::shared_ptr<paimon::vindex::ConcurrentSearcher> searcher;
     MemBuffer buf;
     {
         const auto data = roundtrip_data();
@@ -937,6 +938,8 @@ static void test_memory_allocator_lifetime_and_denial() {
         }, [owner](void* ptr, size_t size, size_t) { free(ptr); owner->used -= size; });
         expected = reader.search(query.data(), params);
         ASSERT_TRUE(owner->used > 0);
+        searcher = reader.concurrent_searcher();
+        ASSERT_TRUE(searcher != nullptr);
         paimon::vindex::Reader denied(make_input(buf), 1024 * 1024);
         denied.set_memory_allocator([](size_t, size_t) -> void* { return nullptr; },
                                     [](void*, size_t, size_t) { ASSERT_TRUE(false); });
@@ -944,12 +947,17 @@ static void test_memory_allocator_lifetime_and_denial() {
         owner.reset();
         ASSERT_TRUE(!weak.expired());
     }
+    ASSERT_TRUE(!weak.expired());
+    const auto after_reader_drop = searcher->search(query.data(), params);
+    ASSERT_TRUE(after_reader_drop.ids == expected.ids);
+    ASSERT_TRUE(after_reader_drop.distances == expected.distances);
+    searcher.reset();
     ASSERT_TRUE(weak.expired());
     printf("PASS memory_allocator_lifetime_and_denial\n");
 }
 
-static void test_shared_searcher_concurrency_and_lifetime() {
-    std::shared_ptr<paimon::vindex::SharedSearcher> searcher;
+static void test_concurrent_searcher_concurrency_and_lifetime() {
+    std::shared_ptr<paimon::vindex::ConcurrentSearcher> searcher;
     const auto query = query_for_center(0.0f);
     const auto params = paimon::vindex::SearchParams(20, kRoundtripNlist);
     paimon::vindex::SearchResult expected;
@@ -972,7 +980,7 @@ static void test_shared_searcher_concurrency_and_lifetime() {
         };
         paimon::vindex::Reader reader(std::move(input), 1024 * 1024);
         expected = reader.search(query.data(), params);
-        searcher = reader.shared_searcher();
+        searcher = reader.concurrent_searcher();
         ASSERT_TRUE(searcher != nullptr);
         // A one-byte cache forces positional I/O after sharing. The callback
         // can evict the idle Reader without invalidating the shared handle.
@@ -985,14 +993,14 @@ static void test_shared_searcher_concurrency_and_lifetime() {
             return read(requests, count);
         };
         small = std::make_unique<paimon::vindex::Reader>(std::move(streaming), 1);
-        auto shared = small->shared_searcher();
+        auto shared = small->concurrent_searcher();
         ASSERT_TRUE(shared != nullptr);
         evict = true;
         ASSERT_TRUE(shared->search(query.data(), params).ids == expected.ids);
         ASSERT_TRUE(!small);
     }
     ASSERT_TRUE(!weak_input.expired());
-    std::weak_ptr<paimon::vindex::SharedSearcher> weak = searcher;
+    std::weak_ptr<paimon::vindex::ConcurrentSearcher> weak = searcher;
     std::vector<std::thread> workers;
     for (int i = 0; i < 16; ++i) {
         workers.emplace_back([searcher, &query, &params, &expected]() {
@@ -1007,14 +1015,14 @@ static void test_shared_searcher_concurrency_and_lifetime() {
     for (auto& worker : workers) worker.join();
     ASSERT_TRUE(weak.expired());
     ASSERT_TRUE(weak_input.expired());
-    printf("PASS shared_searcher_concurrency_and_lifetime\n");
+    printf("PASS concurrent_searcher_concurrency_and_lifetime\n");
 }
 
 int main() {
     test_allocator_worker_reentry_is_rejected();
     test_memory_allocator_lifetime_and_denial();
 
-    test_shared_searcher_concurrency_and_lifetime();
+    test_concurrent_searcher_concurrency_and_lifetime();
     test_native_open_errors_preserve_details();
     test_supported_index_roundtrips();
     test_worker_callback_reentry_is_rejected();

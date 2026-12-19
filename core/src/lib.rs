@@ -54,4 +54,4 @@ pub mod topk;
 pub mod vamana;
 
 #[cfg(test)]
-mod shared_search_tests;
+mod concurrent_search_tests;

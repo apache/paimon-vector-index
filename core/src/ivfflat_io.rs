@@ -229,6 +229,9 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
     /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
     /// The first mutation while searchers share this metadata clones it.
     pub fn metadata_mut(&mut self) -> &mut IVFFlatMetadata {
+        if std::sync::Arc::strong_count(&self.metadata) > 1 {
+            self.reader.preload.detach_unloaded();
+        }
         std::sync::Arc::make_mut(&mut self.metadata)
     }
 
@@ -496,13 +499,21 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
         }
         let span =
             crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
-        if !self.reader.preload_lists(span, 0)? {
-            return Ok(false);
-        }
-        // The encoded image and decoded FIFO share the same budget.
-        self.list_cache = FlatListCache::new(self.nlist, self.reader.preload.budget)
-            .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
-        Ok(true)
+        let nlist = self.nlist;
+        let cache = self.list_cache.as_ref();
+        self.reader.preload_lists(span, 0, |budget| {
+            if let Some(cache) = cache {
+                let mut resized = FlatListCache::new(nlist, budget).unwrap_or_default();
+                let old = {
+                    let mut cache = cache.lock().unwrap();
+                    // In-flight norm builds will refund their reservations to
+                    // this cache after we remove the lists they used.
+                    resized.pending_norm_bytes = cache.pending_norm_bytes;
+                    std::mem::replace(&mut *cache, resized)
+                };
+                drop(old);
+            }
+        })
     }
 
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
@@ -581,16 +592,21 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
         let resident = size_of::<Self>()
             + size_of::<IVFFlatMetadata>()
             + 2 * size_of::<usize>()
+            + crate::search_stats::SearchObservation::backing_bytes()
             + self.quantizer_centroids.capacity() * size_of::<f32>()
             + self.list_offsets.capacity() * size_of::<i64>()
             + self.list_counts.capacity() * size_of::<i32>()
             + self.list_id_bytes_lens.capacity() * size_of::<i32>();
-        self.reader.preload.budget = self.memory_budget_bytes.saturating_sub(resident);
-        self.list_cache = FlatListCache::new(
-            self.nlist,
-            self.memory_budget_bytes.saturating_sub(resident),
-        )
-        .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
+        let available = self.memory_budget_bytes.saturating_sub(resident);
+        let cache_budget =
+            available.saturating_sub(crate::memory::shared_mutex_bytes::<FlatListCache>());
+        self.list_cache =
+            FlatListCache::new(self.nlist, cache_budget).map(|cache| Arc::new(Mutex::new(cache)));
+        self.reader.preload.budget = if self.list_cache.is_some() {
+            cache_budget
+        } else {
+            available
+        };
         self.loaded = true;
         Ok(())
     }
@@ -725,8 +741,9 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 ));
             }
             let key = self.list_key(list_id);
+            let _evicted;
             let mut cache = self.list_cache.as_ref().unwrap().lock().unwrap();
-            if let Some(entry) = &cache.entries[list_id] {
+            if let Some(entry) = cache.entries.get(list_id).and_then(Option::as_ref) {
                 if entry.list.key == key {
                     self.reader
                         .observation
@@ -735,7 +752,7 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                     continue;
                 }
                 // Low-level callers can edit public range/shape metadata.
-                cache.remove(list_id);
+                _evicted = cache.remove(list_id);
                 cache.order.retain(|&id| id != list_id);
             }
             self.reader
@@ -760,7 +777,8 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                         .is_ok();
                 let list = Arc::new(list);
                 if cacheable {
-                    cache.lock().unwrap().insert(&list);
+                    let evicted = cache.lock().unwrap().insert(&list);
+                    drop(evicted);
                 }
                 results[position] = Some(list);
             }
@@ -1594,6 +1612,7 @@ impl FlatListData {
 /// FIFO avoids per-hit mutation/allocation. Slot and queue capacities, Arc
 /// headers, decoded IDs and aligned payload allocations all count toward the
 /// retained budget. Transient I/O and query-local selections are not retained.
+#[derive(Default)]
 struct FlatListCache {
     entries: Vec<Option<CachedFlatList>>,
     order: VecDeque<usize>,
@@ -1629,15 +1648,15 @@ impl FlatListCache {
         })
     }
 
-    fn remove(&mut self, list_id: usize) {
-        if let Some(entry) = self.entries[list_id].take() {
-            let norms = entry
-                .cosine_norms
-                .as_ref()
-                .map_or(0, |norms| cosine_norm_bytes(norms.len()));
-            self.norm_bytes -= norms;
-            self.retained_bytes -= entry.list.retained_bytes() + norms;
-        }
+    fn remove(&mut self, list_id: usize) -> Option<CachedFlatList> {
+        let entry = self.entries[list_id].take()?;
+        let norms = entry
+            .cosine_norms
+            .as_ref()
+            .map_or(0, |norms| cosine_norm_bytes(norms.len()));
+        self.norm_bytes -= norms;
+        self.retained_bytes -= entry.list.retained_bytes() + norms;
+        Some(entry)
     }
 
     fn cosine_norms(
@@ -1651,7 +1670,7 @@ impl FlatListCache {
             let mut guard = cache.lock().unwrap();
             let available = guard.capacity_bytes - guard.retained_bytes;
             let available = available.saturating_sub(guard.pending_norm_bytes);
-            let entry = guard.entries[list.list_id].as_mut()?;
+            let entry = guard.entries.get_mut(list.list_id)?.as_mut()?;
             if !Arc::ptr_eq(&entry.list, list) {
                 return None;
             }
@@ -1673,7 +1692,7 @@ impl FlatListCache {
         let mut guard = cache.lock().unwrap();
         guard.pending_norm_bytes -= bytes;
         let available = guard.capacity_bytes - guard.retained_bytes;
-        let entry = guard.entries[list.list_id].as_mut()?;
+        let entry = guard.entries.get_mut(list.list_id)?.as_mut()?;
         if !Arc::ptr_eq(&entry.list, list) || !entry.building_norms {
             return None;
         }
@@ -1687,11 +1706,11 @@ impl FlatListCache {
         Some(norms)
     }
 
-    fn insert(&mut self, list: &Arc<FlatListData>) {
+    fn insert(&mut self, list: &Arc<FlatListData>) -> Vec<CachedFlatList> {
         let bytes = list.retained_bytes();
         let list_id = list.list_id;
-        if bytes > self.capacity_bytes || self.entries[list_id].is_some() {
-            return;
+        if bytes > self.capacity_bytes || self.entries.get(list_id).is_none_or(Option::is_some) {
+            return Vec::new();
         }
         // Drop optional norms before evicting decoded posting lists.
         if bytes > self.capacity_bytes - self.retained_bytes && self.norm_bytes > 0 {
@@ -1709,9 +1728,10 @@ impl FlatListCache {
                 }
             }
         }
+        let mut evicted = Vec::new();
         while bytes > self.capacity_bytes - self.retained_bytes {
             let oldest = self.order.pop_front().expect("nonempty cache over budget");
-            self.remove(oldest);
+            evicted.extend(self.remove(oldest));
         }
         self.retained_bytes += bytes;
         self.order.push_back(list_id);
@@ -1720,6 +1740,7 @@ impl FlatListCache {
             cosine_norms: None,
             building_norms: false,
         });
+        evicted
     }
 }
 

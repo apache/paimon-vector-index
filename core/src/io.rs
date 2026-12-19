@@ -121,8 +121,8 @@ impl<R> MeasuredSeekRead<R> {
 impl<R: SeekRead> SeekRead for MeasuredSeekRead<R> {
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
         // The resident image serves the entire request, without adapter I/O.
-        if self.inner.preload.is_loaded() {
-            return self.inner.pread(ranges);
+        if self.inner.preload.read(ranges)? {
+            return Ok(());
         }
         let measurement = self.metrics.as_ref().map(|_| {
             let requested_bytes = ranges.iter().fold(0usize, |total, request| {
@@ -130,7 +130,7 @@ impl<R: SeekRead> SeekRead for MeasuredSeekRead<R> {
             });
             (Instant::now(), requested_bytes)
         });
-        let result = self.inner.pread(ranges);
+        let result = self.inner.pread_source(ranges);
         if let (Some(metrics), Some((started, requested_bytes))) =
             (self.metrics.as_mut(), measurement)
         {
@@ -557,7 +557,7 @@ pub struct IVFPQIndexReader<R: SeekRead> {
     pub by_residual: bool,
     pub total_vectors: i64,
     metadata: std::sync::Arc<IVFPQMetadata>,
-    host_table: Option<crate::memory::SharedBuffer<f32>>,
+    prepared_table: Option<crate::memory::SharedBuffer<f32>>,
     pub transposed_codes: bool,
     /// Whether heavy data (centroids, codebooks, offset table) has been loaded
     loaded: bool,
@@ -596,6 +596,9 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
     /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
     /// The first mutation while searchers share this metadata clones it.
     pub fn metadata_mut(&mut self) -> &mut IVFPQMetadata {
+        if std::sync::Arc::strong_count(&self.metadata) > 1 {
+            self.reader.inner.preload.detach_unloaded();
+        }
         std::sync::Arc::make_mut(&mut self.metadata)
     }
 
@@ -615,7 +618,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             total_vectors: self.total_vectors,
             metadata: self.metadata.clone(),
             transposed_codes: self.transposed_codes,
-            host_table: self.host_table.clone(),
+            prepared_table: self.prepared_table.clone(),
             loaded: self.loaded,
             has_opq: self.has_opq,
         }))
@@ -741,7 +744,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                 list_id_bytes_lens: Vec::new(),
                 precomputed_table: Vec::new(),
             }),
-            host_table: None,
+            prepared_table: None,
             transposed_codes,
             loaded: false,
             has_opq,
@@ -773,11 +776,13 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         };
         let metadata = pq_metadata_bytes(self.d, self.nlist, self.m, self.ksub, self.has_opq)?
             .saturating_add(size_of::<Self>())
+            .saturating_add(size_of::<IVFPQMetadata>() + 2 * size_of::<usize>())
+            .saturating_add(crate::search_stats::SearchObservation::backing_bytes())
             .saturating_add(table_bytes);
         let span =
             crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
         let input = &mut self.reader.inner;
-        input.preload_lists(span, metadata)
+        input.preload_lists(span, metadata, |_| {})
     }
 
     /// Load centroids, codebooks, and offset table. Called automatically on first search.
@@ -910,9 +915,10 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         Ok(())
     }
 
-    /// Active table for both the ordinary and host-backed storage paths.
+    /// Active table, including tables prepared after creating a concurrent
+    /// searcher and tables in host allocations.
     pub fn precomputed_table(&self) -> &[f32] {
-        self.host_table
+        self.prepared_table
             .as_deref()
             .unwrap_or(&self.precomputed_table)
     }
@@ -932,8 +938,12 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                 fill_precomputed_table(table, &self.quantizer_centroids, &self.pq, self.d);
                 Ok(())
             };
-            if self.reader.inner.allocator.is_some() {
-                self.host_table = Some(crate::memory::SharedBuffer::try_init_with(
+            if self.reader.inner.allocator.is_some()
+                || std::sync::Arc::strong_count(&self.metadata) > 1
+            {
+                // Earlier searchers keep their scoring mode, while all handles
+                // continue to use the same immutable index metadata.
+                self.prepared_table = Some(crate::memory::SharedBuffer::try_init_with(
                     len,
                     0.0,
                     &self.reader.inner.allocator,

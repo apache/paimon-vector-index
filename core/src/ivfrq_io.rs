@@ -311,6 +311,9 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
     /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
     /// The first mutation while searchers share this metadata clones it.
     pub fn metadata_mut(&mut self) -> &mut IVFRQMetadata {
+        if std::sync::Arc::strong_count(&self.metadata) > 1 {
+            self.reader.preload.detach_unloaded();
+        }
         std::sync::Arc::make_mut(&mut self.metadata)
     }
 
@@ -586,12 +589,14 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
             return Ok(true);
         }
         let metadata = rq_metadata_bytes(self.d, self.nlist, self.rotation_rounds)?
-            .saturating_add(size_of::<Self>());
+            .saturating_add(size_of::<Self>())
+            .saturating_add(size_of::<IVFRQMetadata>() + 2 * size_of::<usize>())
+            .saturating_add(crate::search_stats::SearchObservation::backing_bytes());
         let span = crate::preload::ListSpan::new(&self.list_offsets, |id| {
             Ok(self.list_payload_meta(id)?.map_or(0, |m| m.payload_len))
         })?;
         let input = &mut self.reader;
-        input.preload_lists(span, metadata)
+        input.preload_lists(span, metadata, |_| {})
     }
 
     pub fn ensure_loaded(&mut self) -> io::Result<()> {

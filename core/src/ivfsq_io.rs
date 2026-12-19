@@ -225,6 +225,9 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
     /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
     /// The first mutation while searchers share this metadata clones it.
     pub fn metadata_mut(&mut self) -> &mut IVFSQMetadata {
+        if std::sync::Arc::strong_count(&self.metadata) > 1 {
+            self.reader.preload.detach_unloaded();
+        }
         std::sync::Arc::make_mut(&mut self.metadata)
     }
 
@@ -443,6 +446,7 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
         let resident = size_of::<Self>()
             + size_of::<IVFSQMetadata>()
             + 2 * size_of::<usize>()
+            + crate::search_stats::SearchObservation::backing_bytes()
             + quantizer_centroids.capacity() * size_of::<f32>()
             + list_offsets.capacity() * size_of::<i64>()
             + list_counts.capacity() * size_of::<i32>()
@@ -452,12 +456,18 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                 .chain(&list_sqs)
                 .map(|sq| (sq.mins.capacity() + sq.maxs.capacity()) * size_of::<f32>())
                 .sum::<usize>();
+        let available = options.memory_budget_bytes.saturating_sub(resident);
+        let cache_budget =
+            available.saturating_sub(crate::memory::shared_mutex_bytes::<SqListCache>());
         let list_cache =
-            SqListCache::new(nlist, options.memory_budget_bytes.saturating_sub(resident))
-                .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
+            SqListCache::new(nlist, cache_budget).map(|cache| Arc::new(Mutex::new(cache)));
 
         let mut reader = crate::search_stats::ObservedReader::new(reader);
-        reader.preload.budget = options.memory_budget_bytes.saturating_sub(resident);
+        reader.preload.budget = if list_cache.is_some() {
+            cache_budget
+        } else {
+            available
+        };
         Ok(Self {
             reader,
             d,
@@ -484,13 +494,15 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
         }
         let span =
             crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
-        if !self.reader.preload_lists(span, 0)? {
-            return Ok(false);
-        }
-        // The encoded image and decoded FIFO share the same budget.
-        self.list_cache = SqListCache::new(self.nlist, self.reader.preload.budget)
-            .map(|cache| Arc::new(std::sync::Mutex::new(cache)));
-        Ok(true)
+        let nlist = self.nlist;
+        let cache = self.list_cache.as_ref();
+        self.reader.preload_lists(span, 0, |budget| {
+            if let Some(cache) = cache {
+                let resized = SqListCache::new(nlist, budget).unwrap_or_default();
+                let old = std::mem::replace(&mut *cache.lock().unwrap(), resized);
+                drop(old);
+            }
+        })
     }
 
     pub fn ensure_loaded(&mut self) -> io::Result<()> {
@@ -597,8 +609,9 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     "IVF-SQ list ID out of range",
                 ));
             }
+            let _evicted;
             let mut cache = self.list_cache.as_ref().unwrap().lock().unwrap();
-            if let Some(entry) = &cache.entries[list_id] {
+            if let Some(entry) = cache.entries.get(list_id).and_then(Option::as_ref) {
                 if entry.offset == self.list_offsets[list_id]
                     && entry.count == self.list_counts[list_id]
                     && entry.id_bytes_len == self.list_id_bytes_lens[list_id]
@@ -612,7 +625,7 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                 }
                 // Public reader metadata may have been edited by a low-level
                 // caller. Never serve a payload for a different range or shape.
-                cache.remove(list_id);
+                _evicted = cache.remove(list_id);
                 cache.order.retain(|&id| id != list_id);
             }
             self.reader
@@ -633,13 +646,14 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     && list.codes.retain_with(&self.reader.allocator).is_ok();
                 let list = Arc::new(list);
                 if cacheable {
-                    cache.lock().unwrap().insert(CachedSqList {
+                    let evicted = cache.lock().unwrap().insert(CachedSqList {
                         offset: self.list_offsets[list_id],
                         count: self.list_counts[list_id],
                         id_bytes_len: self.list_id_bytes_lens[list_id],
                         d: self.d,
                         list: Arc::clone(&list),
                     });
+                    drop(evicted);
                 }
                 results[position] = Some(list);
             }
@@ -1428,6 +1442,7 @@ impl SqScanList {
 
 /// FIFO eviction keeps cache bookkeeping O(1) without per-hit allocations.
 /// Both the slot table and queue are reserved and charged to the budget up front.
+#[derive(Default)]
 struct SqListCache {
     entries: Vec<Option<CachedSqList>>,
     order: VecDeque<usize>,
@@ -1459,25 +1474,27 @@ impl SqListCache {
         })
     }
 
-    fn remove(&mut self, list_id: usize) {
-        if let Some(entry) = self.entries[list_id].take() {
-            self.retained_bytes -= entry.retained_bytes();
-        }
+    fn remove(&mut self, list_id: usize) -> Option<CachedSqList> {
+        let entry = self.entries[list_id].take()?;
+        self.retained_bytes -= entry.retained_bytes();
+        Some(entry)
     }
 
-    fn insert(&mut self, entry: CachedSqList) {
+    fn insert(&mut self, entry: CachedSqList) -> Vec<CachedSqList> {
         let bytes = entry.retained_bytes();
         let list_id = entry.list.list_id;
-        if bytes > self.capacity_bytes || self.entries[list_id].is_some() {
-            return;
+        if bytes > self.capacity_bytes || self.entries.get(list_id).is_none_or(Option::is_some) {
+            return Vec::new();
         }
+        let mut evicted = Vec::new();
         while bytes > self.capacity_bytes - self.retained_bytes {
             let oldest = self.order.pop_front().expect("nonempty cache over budget");
-            self.remove(oldest);
+            evicted.extend(self.remove(oldest));
         }
         self.retained_bytes += bytes;
         self.order.push_back(list_id);
         self.entries[list_id] = Some(entry);
+        evicted
     }
 }
 
