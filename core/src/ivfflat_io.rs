@@ -745,9 +745,6 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
             let mut cache = self.list_cache.as_ref().unwrap().lock().unwrap();
             if let Some(entry) = cache.entries.get(list_id).and_then(Option::as_ref) {
                 if entry.list.key == key {
-                    self.reader
-                        .observation
-                        .update(|stats| stats.cache_hits = stats.cache_hits.saturating_add(1));
                     results[position] = Some(Arc::clone(&entry.list));
                     continue;
                 }
@@ -755,11 +752,11 @@ impl<R: SeekRead> IVFFlatIndexReader<R> {
                 _evicted = cache.remove(list_id);
                 cache.order.retain(|&id| id != list_id);
             }
-            self.reader
-                .observation
-                .update(|stats| stats.cache_misses = stats.cache_misses.saturating_add(1));
             misses.push((position, list_id));
         }
+        self.reader
+            .observation
+            .record_list_cache(list_ids.len(), misses.len());
         let mut reads = 0;
         if !misses.is_empty() {
             let missing_ids = misses.iter().map(|&(_, id)| id).collect::<Vec<_>>();

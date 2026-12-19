@@ -617,9 +617,6 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                     && entry.id_bytes_len == self.list_id_bytes_lens[list_id]
                     && entry.d == self.d
                 {
-                    self.reader
-                        .observation
-                        .update(|stats| stats.cache_hits = stats.cache_hits.saturating_add(1));
                     results[position] = Some(Arc::clone(&entry.list));
                     continue;
                 }
@@ -628,11 +625,11 @@ impl<R: SeekRead> IVFSQIndexReader<R> {
                 _evicted = cache.remove(list_id);
                 cache.order.retain(|&id| id != list_id);
             }
-            self.reader
-                .observation
-                .update(|stats| stats.cache_misses = stats.cache_misses.saturating_add(1));
             misses.push((position, list_id));
         }
+        self.reader
+            .observation
+            .record_list_cache(list_ids.len(), misses.len());
         let mut reads = 0;
         if !misses.is_empty() {
             let missing_ids = misses.iter().map(|&(_, id)| id).collect::<Vec<_>>();

@@ -139,6 +139,13 @@ impl SearchObservation {
         });
     }
 
+    pub(crate) fn record_list_cache(&self, probes: usize, misses: usize) {
+        self.update(|stats| {
+            stats.cache_hits = stats.cache_hits.saturating_add((probes - misses) as u64);
+            stats.cache_misses = stats.cache_misses.saturating_add(misses as u64);
+        });
+    }
+
     pub(crate) fn record_graph(&self, width: usize) {
         self.update(|stats| {
             stats.initial_width = stats.initial_width.max(width as u64);
