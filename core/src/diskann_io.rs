@@ -26,7 +26,7 @@ use crate::diskann::{
     DISKANN_ADJACENCY_LOCATOR_BLOCK_NODES as ADJACENCY_LOCATOR_BLOCK_NODES,
     DISKANN_ADJACENCY_LOCATOR_NODE_BYTES,
 };
-use crate::diskann_search::{DiskAnnQueryScratch, DiskAnnSearchStats};
+use crate::diskann_search::{DiskAnnQueryScratch, DiskAnnSearchStats, VectorWindowPlanner};
 use crate::distance::MetricType;
 use crate::io::{ReadRequest, SeekRead, SeekReadCapabilities, SeekWrite};
 use crate::memory::{MemoryAllocator, SharedBuffer};
@@ -697,10 +697,17 @@ const CONCURRENT_WINDOW_METADATA_BYTES: usize = 256;
 // Evictions, lock metrics and the buffer to use for the current query.
 type WindowPublication = (usize, CacheLockMetrics, Arc<SharedBuffer<u8>>);
 
+struct FullVectorCache {
+    bytes: usize,
+    shard_bytes: Vec<usize>,
+}
+
 pub(crate) struct SharedWindowCache {
     shards: Box<[SharedWindowCacheShard]>,
     allocator: Option<Arc<dyn MemoryAllocator>>,
-    account_metadata: AtomicBool,
+    // Set at the first concurrent search. Only a fully cacheable vector
+    // section has a known distribution of all its windows across shards.
+    concurrent: OnceLock<Option<FullVectorCache>>,
 }
 
 struct AdjacencyCacheLoan<'a> {
@@ -788,7 +795,7 @@ impl SharedWindowCache {
         Self {
             shards,
             allocator: None,
-            account_metadata: AtomicBool::new(false),
+            concurrent: OnceLock::new(),
         }
     }
 
@@ -821,12 +828,15 @@ impl SharedWindowCache {
         total.wait_nanos = total.wait_nanos.saturating_add(metrics.wait_nanos);
     }
 
-    fn account_for_metadata(&self) -> io::Result<()> {
-        if self.account_metadata.swap(true, AtomicOrdering::Relaxed) {
+    fn full_vector_cache(&self) -> Option<&FullVectorCache> {
+        self.concurrent.get().and_then(Option::as_ref)
+    }
+
+    fn account_for_metadata(&self, layout: Option<FullVectorCache>) -> io::Result<()> {
+        if self.concurrent.set(layout).is_err() {
             return Ok(());
         }
         for shard in &self.shards {
-            let mut discarded = Vec::new();
             let (mut state, _) = Self::lock_state(shard)?;
             state.retained_bytes = state.entries.values_mut().fold(0usize, |total, entry| {
                 let charged = entry
@@ -836,20 +846,24 @@ impl SharedWindowCache {
                 entry.retained_bytes = entry.retained_bytes.max(charged);
                 total.saturating_add(entry.retained_bytes)
             });
-            state.evict_to(
-                shard.capacity_bytes.load(AtomicOrdering::Relaxed),
-                &mut discarded,
-            );
-            state.shrink_sparse_bookkeeping();
         }
-        Ok(())
+        let capacity = self
+            .full_vector_cache()
+            .map_or_else(|| self.total_capacity(), |layout| layout.bytes);
+        self.set_total_capacity(capacity)
     }
 
     pub(crate) fn set_total_capacity(&self, capacity_bytes: usize) -> io::Result<()> {
+        let full = self
+            .full_vector_cache()
+            .filter(|layout| layout.bytes == capacity_bytes);
         let base_capacity = capacity_bytes / self.shards.len();
         let remainder = capacity_bytes % self.shards.len();
         for (shard_index, shard) in self.shards.iter().enumerate() {
-            let shard_capacity = base_capacity + usize::from(shard_index < remainder);
+            let shard_capacity = match full {
+                Some(layout) => layout.shard_bytes[shard_index],
+                None => base_capacity + usize::from(shard_index < remainder),
+            };
             shard
                 .capacity_bytes
                 .store(shard_capacity, AtomicOrdering::Relaxed);
@@ -857,7 +871,7 @@ impl SharedWindowCache {
             let mut discarded = Vec::new();
             let (mut state, _) = Self::lock_state(shard)?;
             state.evict_to(shard_capacity, &mut discarded);
-            if shard_capacity == 0 || self.account_metadata.load(AtomicOrdering::Relaxed) {
+            if shard_capacity == 0 || self.concurrent.get().is_some() {
                 state.shrink_sparse_bookkeeping();
                 state.loading.shrink_to_fit();
             }
@@ -935,7 +949,7 @@ impl SharedWindowCache {
         // to the query so an admitted window has only one backing allocation.
         let shard = self.shard(offset);
         let host_managed = self.allocator.is_some();
-        let account_metadata = self.account_metadata.load(AtomicOrdering::Relaxed);
+        let account_metadata = self.concurrent.get().is_some();
         let overhead_bytes = if account_metadata {
             overhead_bytes.max(CONCURRENT_WINDOW_METADATA_BYTES)
         } else {
@@ -1725,8 +1739,13 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
     }
 
     fn resize_shared_cache_budgets(&self, total_bytes: usize) -> io::Result<()> {
+        let resident = self.resident()?;
         let desired_adjacency = self.options.adjacency_cache_bytes;
-        let desired_raw = self.options.raw_vector_cache_bytes;
+        let desired_raw = resident
+            .raw_vector_cache
+            .full_vector_cache()
+            .filter(|layout| layout.bytes <= total_bytes.saturating_sub(desired_adjacency))
+            .map_or(self.options.raw_vector_cache_bytes, |layout| layout.bytes);
         let desired_total = desired_adjacency.saturating_add(desired_raw);
         let total_bytes = total_bytes.min(desired_total);
         let adjacency_bytes = if desired_total == 0 {
@@ -1738,7 +1757,6 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .unwrap_or(total_bytes)
         };
         let raw_bytes = total_bytes.saturating_sub(adjacency_bytes);
-        let resident = self.resident()?;
         resident
             .adjacency_cache
             .set_total_capacity(adjacency_bytes)?;
@@ -1865,16 +1883,63 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         self.resident.as_ref().unwrap().try_claim_budget().unwrap()
     }
 
+    fn full_vector_cache_layout(&self) -> io::Result<Option<FullVectorCache>> {
+        let section = self.header.sections.vectors;
+        if section.length == 0 || section.length > self.options.raw_vector_cache_bytes as u64 {
+            return Ok(None);
+        }
+        // The ordinary plan caps the cache at the serialized payload size.
+        // Use spare budget for bookkeeping only after reserving the prefix,
+        // graph cache and any row-ID lookup. Hashing can put several complete
+        // windows on one shard even when others receive none.
+        let available = self
+            .options
+            .max_resident_bytes
+            .saturating_sub(self.resident_plan.steady_bytes)
+            .saturating_sub(self.loaded_row_id_order_bytes()?)
+            .saturating_sub(
+                self.options
+                    .adjacency_preload_bytes
+                    .max(self.hot_adjacency().len()),
+            )
+            .saturating_sub(self.options.adjacency_cache_bytes);
+        let planner = VectorWindowPlanner::new(
+            self.read_plan(),
+            section,
+            self.header.vector_record_size as usize,
+        )?;
+        let cache = self.raw_vector_cache()?;
+        let mut shard_bytes = vec![0; cache.shards.len()];
+        let mut bytes = 0;
+        for window in planner.all_windows(self.header.vector_count as usize) {
+            let charge = window.length + CONCURRENT_WINDOW_METADATA_BYTES;
+            if charge > available - bytes {
+                return Ok(None);
+            }
+            bytes += charge;
+            shard_bytes[cache.shard_index(window.offset)] += charge;
+        }
+        Ok(Some(FullVectorCache { bytes, shard_bytes }))
+    }
+
     pub(crate) fn enable_concurrent_search(&mut self, resident_traversal: bool) -> io::Result<()> {
+        let resident = self.resident()?;
+        if resident.raw_vector_cache.concurrent.get().is_none() {
+            let layout = self.full_vector_cache_layout()?;
+            resident.adjacency_cache.account_for_metadata(None)?;
+            resident.raw_vector_cache.account_for_metadata(layout)?;
+        }
+        if resident.raw_vector_cache.full_vector_cache().is_some() {
+            self.query_scratch
+                .share_vector_windows(&resident.raw_vector_cache)?;
+        }
         // A scratch cache must not pin pages evicted by another handle.
         self.concurrent_resident_traversal = Some(resident_traversal);
         self.query_scratch.recycle_window_caches();
         for worker in &mut self.batch_workers {
             worker.enable_concurrent_search(resident_traversal)?;
         }
-        let resident = self.resident()?;
-        resident.adjacency_cache.account_for_metadata()?;
-        resident.raw_vector_cache.account_for_metadata()
+        Ok(())
     }
 
     pub fn optimize_for_search(&mut self) -> io::Result<()> {

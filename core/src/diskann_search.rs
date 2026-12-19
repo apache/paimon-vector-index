@@ -257,7 +257,11 @@ pub(crate) struct VectorWindowPlanner {
 }
 
 impl VectorWindowPlanner {
-    fn new(plan: ReadPlan, section: SectionRange, record_size: usize) -> io::Result<Self> {
+    pub(crate) fn new(
+        plan: ReadPlan,
+        section: SectionRange,
+        record_size: usize,
+    ) -> io::Result<Self> {
         if record_size == 0 {
             return Err(invalid_data(
                 "DiskANN raw-vector record size must be greater than zero",
@@ -283,6 +287,12 @@ impl VectorWindowPlanner {
             self.section.offset.checked_add(relative_offset as u64)?,
             maximum_length.min(remaining),
         ))
+    }
+
+    pub(crate) fn all_windows(&self, count: usize) -> impl Iterator<Item = ReadWindow> + '_ {
+        (0..count)
+            .step_by(self.records_per_window)
+            .filter_map(|node| self.window_for_node(node))
     }
 
     fn plan_nodes(&self, nodes: impl IntoIterator<Item = usize>) -> Vec<ReadWindow> {
@@ -817,6 +827,20 @@ impl DiskAnnQueryScratch {
 
     fn recycle_vector_windows(&mut self) {
         self.vector_windows.recycle(&mut self.window_buffers);
+    }
+
+    pub(crate) fn share_vector_windows(
+        &self,
+        cache: &crate::diskann_io::SharedWindowCache,
+    ) -> io::Result<()> {
+        // A standalone query can still own a warm page that its original
+        // shard evicted. Transfer the reference before clearing scratch.
+        for (&offset, payload) in &self.vector_windows.entries {
+            if let WindowPayload::Shared(bytes) = payload {
+                cache.publish(offset, Arc::clone(bytes))?;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn recycle_window_caches(&mut self) {
@@ -8656,6 +8680,31 @@ mod tests {
                 ..Default::default()
             }
         }
+    }
+
+    #[test]
+    fn concurrent_search_keeps_warm_raw_windows_with_the_default_budget() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+
+        let (bytes, data, _) = broad_filter_fixture();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let input = HintedReader::<8_000_000>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: reads.clone(),
+        });
+        let mut reader = VectorIndexReader::open(input).unwrap();
+        reader.optimize_for_search().unwrap();
+        let params = VectorSearchParams::with_l_search(10, 64);
+        let query = &data[..8];
+        let expected = reader.search(query, params).unwrap();
+        reads.lock().unwrap().clear();
+
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        assert_eq!(searcher.search(query, params, None).unwrap(), expected);
+        drop(searcher);
+        assert_eq!(reader.search(query, params).unwrap(), expected);
+        assert!(reads.lock().unwrap().is_empty());
     }
 
     #[test]

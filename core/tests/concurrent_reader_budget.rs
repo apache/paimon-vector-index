@@ -115,6 +115,14 @@ fn assert_budget(baseline: usize, budget: usize) {
 }
 
 fn diskann_graph_transpose_and_cached_windows() {
+    fn row_filter(row: usize) -> Vec<u8> {
+        let mut filter = Vec::new();
+        roaring::RoaringTreemap::from_iter([row as u64])
+            .serialize_into(&mut filter)
+            .unwrap();
+        filter
+    }
+
     const ROWS: usize = 8192;
     const D: usize = 128;
     let mut seed = 1u64;
@@ -148,12 +156,12 @@ fn diskann_graph_transpose_and_cached_windows() {
         drop(search());
         for i in 0..filtered_queries {
             let row = (i * 97) % ROWS;
-            let mut filter = Vec::new();
-            roaring::RoaringTreemap::from_iter([row as u64])
-                .serialize_into(&mut filter)
-                .unwrap();
             let result = searcher
-                .search(&data[row * D..(row + 1) * D], params, Some(&filter))
+                .search(
+                    &data[row * D..(row + 1) * D],
+                    params,
+                    Some(&row_filter(row)),
+                )
                 .unwrap();
             assert_eq!(result.0, [row as i64]);
         }
@@ -164,6 +172,31 @@ fn diskann_graph_transpose_and_cached_windows() {
         drop(searcher);
         assert_eq!(LIVE.load(Ordering::Relaxed), baseline);
     }
+
+    // The 2 MiB F16 section spans 16 shards. Warm every 4 KiB window,
+    // including the ones that only fit in the standalone query scratch.
+    let mut reader = VectorIndexReader::open(input.clone()).unwrap();
+    reader.optimize_for_search().unwrap();
+    let rows_per_window = reader.read_plan().unwrap().window_bytes / (D * size_of::<u16>());
+    let probes = (0..ROWS).step_by(rows_per_window);
+    for row in probes.clone() {
+        let query = &data[row * D..(row + 1) * D];
+        reader
+            .search_with_roaring_filter(query, params, &row_filter(row))
+            .unwrap();
+    }
+    input.fail_reads.store(true, Ordering::Relaxed);
+    let searcher = reader.concurrent_searcher().unwrap().unwrap();
+    drop(reader);
+    for row in probes {
+        let query = &data[row * D..(row + 1) * D];
+        let result = searcher
+            .search(query, params, Some(&row_filter(row)))
+            .unwrap();
+        assert_eq!(result.0, [row as i64]);
+    }
+    drop(searcher);
+    assert_eq!(LIVE.load(Ordering::Relaxed), baseline);
 }
 
 fn decoded_ivf_cache_and_preloaded_image() {
