@@ -918,6 +918,7 @@ static void test_memory_allocator_lifetime_and_denial() {
     const auto query = query_for_center(0.0f);
     const auto params = paimon::vindex::SearchParams(20, kRoundtripNlist);
     paimon::vindex::SearchResult expected;
+    std::shared_ptr<paimon::vindex::ConcurrentSearcher> searcher;
     MemBuffer buf;
     {
         const auto data = roundtrip_data();
@@ -937,6 +938,8 @@ static void test_memory_allocator_lifetime_and_denial() {
         }, [owner](void* ptr, size_t size, size_t) { free(ptr); owner->used -= size; });
         expected = reader.search(query.data(), params);
         ASSERT_TRUE(owner->used > 0);
+        searcher = reader.concurrent_searcher();
+        ASSERT_TRUE(searcher != nullptr);
         paimon::vindex::Reader denied(make_input(buf), 1024 * 1024);
         denied.set_memory_allocator([](size_t, size_t) -> void* { return nullptr; },
                                     [](void*, size_t, size_t) { ASSERT_TRUE(false); });
@@ -944,13 +947,82 @@ static void test_memory_allocator_lifetime_and_denial() {
         owner.reset();
         ASSERT_TRUE(!weak.expired());
     }
+    ASSERT_TRUE(!weak.expired());
+    const auto after_reader_drop = searcher->search(query.data(), params);
+    ASSERT_TRUE(after_reader_drop.ids == expected.ids);
+    ASSERT_TRUE(after_reader_drop.distances == expected.distances);
+    searcher.reset();
     ASSERT_TRUE(weak.expired());
     printf("PASS memory_allocator_lifetime_and_denial\n");
+}
+
+static void test_concurrent_searcher_concurrency_and_lifetime() {
+    std::shared_ptr<paimon::vindex::ConcurrentSearcher> searcher;
+    const auto query = query_for_center(0.0f);
+    const auto params = paimon::vindex::SearchParams(20, kRoundtripNlist);
+    paimon::vindex::SearchResult expected;
+    std::weak_ptr<MemBuffer> weak_input;
+    {
+        const auto data = roundtrip_data();
+        const auto ids = roundtrip_ids();
+        paimon::vindex::Trainer trainer({
+            {"index.type", "ivf_flat"}, {"dimension", "8"}, {"nlist", "4"}, {"metric", "cosine"}});
+        auto training = trainer.add_training_vectors(data.data(), kRoundtripVectorCount).finish_training();
+        paimon::vindex::Writer writer(std::move(training));
+        writer.add_vectors(ids.data(), data.data(), kRoundtripVectorCount);
+        auto buf = std::make_shared<MemBuffer>();
+        weak_input = buf;
+        writer.write_index(make_output(*buf));
+        auto input = make_input(*buf);
+        input.read_ranges_fn = [buf, read = input.read_ranges_fn](
+                paimon::vindex::ReadRequest* requests, size_t count) {
+            return read(requests, count);
+        };
+        paimon::vindex::Reader reader(std::move(input), 1024 * 1024);
+        expected = reader.search(query.data(), params);
+        searcher = reader.concurrent_searcher();
+        ASSERT_TRUE(searcher != nullptr);
+        // A one-byte cache forces positional I/O after sharing. The callback
+        // can evict the idle Reader without invalidating the shared handle.
+        std::unique_ptr<paimon::vindex::Reader> small;
+        bool evict = false;
+        auto streaming = make_input(*buf);
+        streaming.read_ranges_fn = [&, read = streaming.read_ranges_fn](
+                paimon::vindex::ReadRequest* requests, size_t count) {
+            if (evict) small.reset();
+            return read(requests, count);
+        };
+        small = std::make_unique<paimon::vindex::Reader>(std::move(streaming), 1);
+        auto shared = small->concurrent_searcher();
+        ASSERT_TRUE(shared != nullptr);
+        evict = true;
+        ASSERT_TRUE(shared->search(query.data(), params).ids == expected.ids);
+        ASSERT_TRUE(!small);
+    }
+    ASSERT_TRUE(!weak_input.expired());
+    std::weak_ptr<paimon::vindex::ConcurrentSearcher> weak = searcher;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < 16; ++i) {
+        workers.emplace_back([searcher, &query, &params, &expected]() {
+            for (int repeat = 0; repeat < 100; ++repeat) {
+                const auto actual = searcher->search(query.data(), params);
+                ASSERT_TRUE(actual.ids == expected.ids);
+                ASSERT_TRUE(actual.distances == expected.distances);
+            }
+        });
+    }
+    searcher.reset(); // Each active query retains independent shared ownership.
+    for (auto& worker : workers) worker.join();
+    ASSERT_TRUE(weak.expired());
+    ASSERT_TRUE(weak_input.expired());
+    printf("PASS concurrent_searcher_concurrency_and_lifetime\n");
 }
 
 int main() {
     test_allocator_worker_reentry_is_rejected();
     test_memory_allocator_lifetime_and_denial();
+
+    test_concurrent_searcher_concurrency_and_lifetime();
     test_native_open_errors_preserve_details();
     test_supported_index_roundtrips();
     test_worker_callback_reentry_is_rejected();

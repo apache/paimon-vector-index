@@ -22,14 +22,14 @@
 use crate::index::VectorIndexReader;
 use crate::io::{ReadRequest, SeekRead};
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 const CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Default)]
 pub(crate) struct Preload {
     pub(crate) budget: usize,
-    image: Option<Arc<Image>>,
+    image: Option<Arc<OnceLock<Image>>>,
 }
 
 struct Image {
@@ -72,8 +72,23 @@ impl ListSpan {
 }
 
 impl Preload {
+    fn image(&self) -> Option<&Image> {
+        self.image.as_ref()?.get()
+    }
+
     pub(crate) fn is_loaded(&self) -> bool {
-        self.image.is_some()
+        self.image().is_some()
+    }
+
+    pub(crate) fn share_with(&mut self, other: &mut Self) {
+        other.image = Some(self.image.get_or_insert_with(Arc::default).clone());
+    }
+
+    pub(crate) fn detach_unloaded(&mut self) {
+        // A future image must describe the same list metadata as its readers.
+        if !self.is_loaded() {
+            self.image = None;
+        }
     }
 
     pub(crate) fn load<R: SeekRead>(
@@ -82,13 +97,14 @@ impl Preload {
         span: ListSpan,
         metadata: usize,
         allocator: &Option<Arc<dyn crate::memory::MemoryAllocator>>,
+        resize_cache: impl FnOnce(usize),
     ) -> io::Result<bool> {
         if self.is_loaded() {
             return Ok(true);
         }
         let start = span.start.unwrap_or(0);
         let len = usize::try_from(span.end - start).map_err(|_| invalid_span())?;
-        let overhead = size_of::<Image>()
+        let overhead = size_of::<OnceLock<Image>>()
             + 2 * size_of::<usize>()
             + crate::memory::SharedBuffer::<u8>::backing_overhead(allocator.is_some() && len != 0);
         let Some(available) = self.budget.saturating_sub(metadata).checked_sub(overhead) else {
@@ -126,15 +142,18 @@ impl Preload {
             read(&mut bytes)?;
             bytes.into()
         };
-        // Publish only after all reads succeed. A failed attempt leaves the
-        // original reader and its decoded-list cache usable for a retry.
+        // Charge the image and shrink the decoded cache before concurrent
+        // readers can use the image. Failed reads leave both unchanged.
         self.budget = available - bytes.capacity();
-        self.image = Some(Arc::new(Image { start, bytes }));
+        resize_cache(self.budget);
+        self.image
+            .get_or_insert_with(Arc::default)
+            .get_or_init(|| Image { start, bytes });
         Ok(true)
     }
 
     pub(crate) fn read(&self, ranges: &mut [ReadRequest<'_>]) -> io::Result<bool> {
-        let Some(image) = &self.image else {
+        let Some(image) = self.image() else {
             return Ok(false);
         };
         for range in ranges {

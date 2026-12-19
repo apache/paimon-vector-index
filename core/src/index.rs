@@ -1603,6 +1603,8 @@ impl VectorIndexWriter {
     }
 }
 
+// Boxing DiskANN would change the public enum constructors and match arms.
+#[allow(clippy::large_enum_variant)]
 pub enum VectorIndexReader<R: SeekRead> {
     IvfFlat(IVFFlatIndexReader<R>),
     IvfSq(IVFSQIndexReader<R>),
@@ -1879,7 +1881,8 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
     }
 
-    /// Install a host allocator once, after open and before warm-up or search.
+    /// Install a host allocator once, after open and before warm-up, search,
+    /// or concurrent searcher creation.
     /// This covers retained reader buffers. Query scratch and public owned
     /// vectors continue to use Rust allocation. No data is read by this call.
     pub fn set_memory_allocator(
@@ -1895,6 +1898,8 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
     }
 
+    /// DiskANN returns `WouldBlock` if a concurrent budget reservation
+    /// prevents prefix loading. Retry after the competing operation finishes.
     pub fn optimize_for_search(&mut self) -> io::Result<()> {
         match self {
             Self::IvfFlat(reader) => reader.ensure_loaded(),
@@ -1945,6 +1950,75 @@ impl<R: SeekRead> VectorIndexReader<R> {
                 "search-width calibration is currently only available for DiskANN",
             )),
         }
+    }
+
+    /// Create a Top-K searcher for concurrent callers. Each query uses its own
+    /// positional input and scratch space. Across threads, the input must be
+    /// `Sync` and supply independent handles through `try_clone_reader`.
+    /// Returns `None` when the input cannot fork. The mutable reader stays usable.
+    pub fn concurrent_searcher(&mut self) -> io::Result<Option<VectorIndexConcurrentSearcher<R>>> {
+        match self {
+            Self::IvfFlat(r) => r.ensure_loaded()?,
+            Self::IvfSq(r) => r.ensure_loaded()?,
+            Self::IvfPq(r) => r.ensure_loaded()?,
+            Self::IvfRq(r) => r.ensure_loaded()?,
+            Self::DiskAnn(r) => r.ensure_resident()?,
+        }
+        let Some(mut template) = self.fork_for_search()? else {
+            return Ok(None);
+        };
+        // An input can be a factory whose children cannot themselves fork.
+        // Check the exact path used by search while the caller can still
+        // choose to keep using the original reader.
+        if template.fork_for_search()?.is_none() {
+            return Ok(None);
+        }
+        match (self, &mut template) {
+            (Self::IvfFlat(reader), Self::IvfFlat(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::IvfSq(reader), Self::IvfSq(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::IvfPq(reader), Self::IvfPq(fork)) => {
+                reader
+                    .reader
+                    .inner
+                    .share_preload_with(&mut fork.reader.inner);
+            }
+            (Self::IvfRq(reader), Self::IvfRq(fork)) => {
+                reader.reader.share_preload_with(&mut fork.reader);
+            }
+            (Self::DiskAnn(reader), Self::DiskAnn(fork)) => {
+                let policy = reader.use_resident_traversal();
+                reader.enable_concurrent_search(policy)?;
+                fork.enable_concurrent_search(policy)?;
+            }
+            _ => unreachable!("a fork has the same index type"),
+        }
+        Ok(Some(VectorIndexConcurrentSearcher { template }))
+    }
+
+    fn fork_for_search(&self) -> io::Result<Option<Self>> {
+        let fork = match self {
+            Self::IvfFlat(r) => r.fork_for_search()?.map(Self::IvfFlat),
+            Self::IvfSq(r) => r.fork_for_search()?.map(Self::IvfSq),
+            Self::IvfPq(r) => r.fork_for_search()?.map(Self::IvfPq),
+            Self::IvfRq(r) => r.fork_for_search()?.map(Self::IvfRq),
+            Self::DiskAnn(r) => r.try_clone_with_shared_state()?.map(Self::DiskAnn),
+        };
+        // Worker clones aggregate within a batch. Each top-level search
+        // starts a separate observation, including on validation failures.
+        Ok(fork.map(|mut fork| {
+            match &mut fork {
+                Self::IvfFlat(r) => r.reader.observation = Default::default(),
+                Self::IvfSq(r) => r.reader.observation = Default::default(),
+                Self::IvfPq(r) => r.reader.inner.observation = Default::default(),
+                Self::IvfRq(r) => r.reader.observation = Default::default(),
+                Self::DiskAnn(r) => r.reader.observation = Default::default(),
+            }
+            fork
+        }))
     }
 
     pub fn search(
@@ -3061,6 +3135,36 @@ fn validate_finite_values(values: &[f32], len: usize, value_name: &str) -> io::R
         }
     }
     Ok(())
+}
+
+/// Concurrent Top-K with query-local I/O, statistics and scratch space.
+/// Share across threads when the input adapter also implements Sync.
+pub struct VectorIndexConcurrentSearcher<R: SeekRead> {
+    template: VectorIndexReader<R>,
+}
+
+impl<R: SeekRead> VectorIndexConcurrentSearcher<R> {
+    pub fn dimension(&self) -> usize {
+        self.template.dimension()
+    }
+
+    pub fn search(
+        &self,
+        query: &[f32],
+        params: VectorSearchParams,
+        filter: Option<&[u8]>,
+    ) -> io::Result<(Vec<i64>, Vec<f32>)> {
+        // An adapter may run another search while cloning or reading. The
+        // template is immutable, so neither callback needs a template lock.
+        let mut reader = self
+            .template
+            .fork_for_search()?
+            .ok_or_else(|| io::Error::other("shared input no longer cloneable"))?;
+        match filter {
+            Some(bytes) => reader.search_with_roaring_filter(query, params, bytes),
+            None => reader.search(query, params),
+        }
+    }
 }
 
 #[cfg(test)]

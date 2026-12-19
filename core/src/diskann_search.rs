@@ -257,7 +257,11 @@ pub(crate) struct VectorWindowPlanner {
 }
 
 impl VectorWindowPlanner {
-    fn new(plan: ReadPlan, section: SectionRange, record_size: usize) -> io::Result<Self> {
+    pub(crate) fn new(
+        plan: ReadPlan,
+        section: SectionRange,
+        record_size: usize,
+    ) -> io::Result<Self> {
         if record_size == 0 {
             return Err(invalid_data(
                 "DiskANN raw-vector record size must be greater than zero",
@@ -283,6 +287,12 @@ impl VectorWindowPlanner {
             self.section.offset.checked_add(relative_offset as u64)?,
             maximum_length.min(remaining),
         ))
+    }
+
+    pub(crate) fn all_windows(&self, count: usize) -> impl Iterator<Item = ReadWindow> + '_ {
+        (0..count)
+            .step_by(self.records_per_window)
+            .filter_map(|node| self.window_for_node(node))
     }
 
     fn plan_nodes(&self, nodes: impl IntoIterator<Item = usize>) -> Vec<ReadWindow> {
@@ -819,9 +829,31 @@ impl DiskAnnQueryScratch {
         self.vector_windows.recycle(&mut self.window_buffers);
     }
 
+    pub(crate) fn share_vector_windows(
+        &self,
+        cache: &crate::diskann_io::SharedWindowCache,
+    ) -> io::Result<()> {
+        // A standalone query can still own a warm page that its original
+        // shard evicted. Transfer the reference before clearing scratch.
+        for (&offset, payload) in &self.vector_windows.entries {
+            if let WindowPayload::Shared(bytes) = payload {
+                cache.publish(offset, Arc::clone(bytes))?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn recycle_window_caches(&mut self) {
         self.recycle_adjacency_windows();
         self.recycle_vector_windows();
+    }
+
+    fn finish_rerank(&mut self, release_vectors: bool) {
+        if release_vectors {
+            self.recycle_window_caches();
+        } else {
+            self.recycle_adjacency_windows();
+        }
     }
 
     fn prepare_distance_table(&mut self, len: usize) -> &mut [f32] {
@@ -1028,7 +1060,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         if filtered {
             self.ensure_resident()?;
         } else {
-            self.optimize_for_search()?;
+            self.prepare_for_query()?;
         }
         let mut workers = std::mem::take(&mut self.batch_workers);
         workers.truncate(worker_count);
@@ -1264,7 +1296,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         let strategy = self.filtered_candidate_strategy(matching_count, top_k, l_search);
         if self.header.is_interleaved() {
             if matches!(strategy, FilteredCandidateStrategy::Graph { .. }) {
-                self.optimize_for_search()?;
+                self.prepare_for_query()?;
             }
             let worker_count = query_count.min(rayon::current_num_threads());
             if worker_count <= 1 {
@@ -1320,7 +1352,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         }
         // Preload once on the parent; candidate workers share the resulting
         // immutable adjacency rather than issuing duplicate preload reads.
-        self.optimize_for_search()?;
+        self.prepare_for_query()?;
         let worker_count = query_count.min(rayon::current_num_threads());
         if worker_count <= 1 {
             self.batch_workers.clear();
@@ -1565,7 +1597,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 .collect::<Vec<_>>();
             let worker_count = graph_indices.len().min(rayon::current_num_threads());
             if worker_count != 0 && graph_budget != 0 {
-                self.optimize_for_search()?;
+                self.prepare_for_query()?;
             }
             let mut workers = if worker_count > 1 {
                 self.take_batch_workers(worker_count, true)?
@@ -1992,13 +2024,22 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             .max(query_count);
     }
 
+    fn prepare_unfiltered_search(&mut self) -> io::Result<()> {
+        if self.has_concurrent_searcher() {
+            // Take the nonblocking warm-up path even if the owner is gone.
+            self.prepare_for_query()
+        } else {
+            self.ensure_resident()
+        }
+    }
+
     fn generate_unfiltered_candidate_nodes(
         &mut self,
         query: &[f32],
         top_k: usize,
         l_search: usize,
     ) -> io::Result<Vec<usize>> {
-        self.ensure_resident()?;
+        self.prepare_unfiltered_search()?;
         let search_list_size = resolve_diskann_l_search(top_k, l_search);
         let mut scratch = std::mem::take(&mut self.query_scratch);
         let result = (|| {
@@ -2106,7 +2147,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         if top_k == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        self.ensure_resident()?;
+        self.prepare_unfiltered_search()?;
         let search_list_size = resolve_diskann_l_search(top_k, l_search);
         let mut scratch = std::mem::take(&mut self.query_scratch);
         let result = (|| {
@@ -2189,7 +2230,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 &mut scratch.window_buffers,
             )
         })();
-        scratch.recycle_adjacency_windows();
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -2583,7 +2624,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
         if matches!(
             options.read_tier,
             DeploymentProfile::RemoteStorage | DeploymentProfile::ObjectStore
-        ) && !self.adjacency_fully_preloaded()
+        ) && !self.use_resident_traversal()
         {
             return scan;
         }
@@ -2594,7 +2635,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             l_search,
             self.header.max_degree as usize,
             plan,
-            self.adjacency_fully_preloaded(),
+            self.use_resident_traversal(),
         );
         let FilteredCandidateStrategy::Graph {
             search_list_size, ..
@@ -2615,7 +2656,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             .saturating_mul(2)
             .saturating_mul(plan.window_bytes) as u64;
         if options.read_tier != DeploymentProfile::Memory
-            && !self.adjacency_fully_preloaded()
+            && !self.use_resident_traversal()
             && (options.adjacency_cache_bytes as u64)
                 < cold_adjacency_bytes.min(estimated_working_set)
         {
@@ -2682,7 +2723,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 .saturating_add(1);
             return Ok(None);
         }
-        self.optimize_for_search()?;
+        self.prepare_for_query()?;
         let mut scratch = std::mem::take(&mut self.query_scratch);
         let graph_candidates = (|| {
             let mut cursor = self.start_graph_search(
@@ -2953,7 +2994,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
                 )
             }
         };
-        scratch.recycle_adjacency_windows();
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -3159,11 +3200,7 @@ impl<R: SeekRead> crate::diskann_io::DiskAnnIndexReader<R> {
             }
             Ok((ids, distances))
         })();
-        if result.is_err() {
-            scratch.recycle_window_caches();
-        } else {
-            scratch.recycle_adjacency_windows();
-        }
+        scratch.finish_rerank(self.has_concurrent_searcher() || result.is_err());
         self.query_scratch = scratch;
         result
     }
@@ -8552,8 +8589,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn diskann_broad_random_access_filter_uses_graph_candidate_io() {
+    fn broad_filter_fixture() -> (Vec<u8>, Vec<f32>, Vec<i64>) {
         let dimension = 8;
         let indexed_count = 2048;
         let data = (0..indexed_count * dimension)
@@ -8574,6 +8610,317 @@ mod tests {
         index.add(&data, &ids);
         let mut bytes = Vec::new();
         write_diskann_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        (bytes, data, ids)
+    }
+
+    #[test]
+    fn shared_filters_see_the_same_adjacency_prefix_in_either_warmup_order() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+        let (bytes, data, _) = broad_filter_fixture();
+        let header = crate::diskann_io::DiskAnnHeader::decode(&bytes[..256]).unwrap();
+        // With this budget the row-ID decode peak fits only without the prefix.
+        for share_first in [true, false] {
+            let reads = Arc::new(Mutex::new(Vec::new()));
+            let input = CloneCountingReader {
+                bytes: bytes.clone().into(),
+                clone_count: Arc::default(),
+                reads: reads.clone(),
+            };
+            let mut reader =
+                VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(42_777))
+                    .unwrap();
+            let searcher = if share_first {
+                let searcher = reader.concurrent_searcher().unwrap().unwrap();
+                reader.optimize_for_search().unwrap();
+                searcher
+            } else {
+                reader.optimize_for_search().unwrap();
+                reader.concurrent_searcher().unwrap().unwrap()
+            };
+            let plan = reader.read_plan().unwrap();
+            assert_eq!(plan.adjacency_preload_bytes, DISKANN_PAGE_SIZE as usize);
+            reads.lock().unwrap().clear();
+            for id in [1000_u64, 2024, 1000, 2024] {
+                let mut filter = Vec::new();
+                RoaringTreemap::from_iter([id])
+                    .serialize_into(&mut filter)
+                    .unwrap();
+                let result = searcher
+                    .search(
+                        &data[..8],
+                        VectorSearchParams::with_l_search(1, 200),
+                        Some(&filter),
+                    )
+                    .unwrap();
+                assert_eq!(result.0, [id as i64]);
+            }
+            assert!(!reads
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|&(offset, _)| offset == header.sections.row_id_order.offset));
+            let after = reader.read_plan().unwrap();
+            assert_eq!(after.raw_vector_cache_bytes, plan.raw_vector_cache_bytes);
+            assert_eq!(after.adjacency_cache_bytes, plan.adjacency_cache_bytes);
+        }
+    }
+
+    #[derive(Clone)]
+    struct HintedReader<const NANOS: u64>(CloneCountingReader);
+    impl<const NANOS: u64> SeekRead for HintedReader<NANOS> {
+        fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+            self.0.pread(ranges)
+        }
+        fn try_clone_reader(&self) -> io::Result<Option<Self>> {
+            Ok(Some(self.clone()))
+        }
+        fn read_capabilities(&self) -> SeekReadCapabilities {
+            SeekReadCapabilities {
+                estimated_random_read_latency_nanos: NANOS,
+                ..Default::default()
+            }
+        }
+    }
+
+    #[test]
+    fn concurrent_search_keeps_warm_raw_windows_with_the_default_budget() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+
+        let (bytes, data, _) = broad_filter_fixture();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let input = HintedReader::<8_000_000>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: reads.clone(),
+        });
+        let mut reader = VectorIndexReader::open(input).unwrap();
+        reader.optimize_for_search().unwrap();
+        let params = VectorSearchParams::with_l_search(10, 64);
+        let query = &data[..8];
+        let expected = reader.search(query, params).unwrap();
+        reads.lock().unwrap().clear();
+
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        assert_eq!(searcher.search(query, params, None).unwrap(), expected);
+        drop(searcher);
+        assert_eq!(reader.search(query, params).unwrap(), expected);
+        assert!(reads.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn another_searcher_warming_the_graph_preserves_cold_top_one() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+        let (bytes, data, ids) = broad_filter_fixture();
+        let input = HintedReader::<100>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: Arc::default(),
+        });
+        let mut reader =
+            VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
+                .unwrap();
+        let a = reader.concurrent_searcher().unwrap().unwrap();
+        let b = reader.concurrent_searcher().unwrap().unwrap();
+        let cold = reader.read_plan().unwrap();
+        assert!(cold.graph_beam_width > 1);
+        let queries = || {
+            [8, 32].into_iter().flat_map(|l| {
+                data.chunks_exact(8)
+                    .take(100)
+                    .map(move |q| (q, VectorSearchParams::with_l_search(1, l)))
+            })
+        };
+        let before = {
+            let VectorIndexReader::DiskAnn(parent) = &reader else {
+                unreachable!()
+            };
+            // A competing budget owner keeps the graph cold without blocking A.
+            let _busy = parent.hold_cache_budget();
+            queries()
+                .map(|(q, p)| a.search(q, p, None).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(reader.read_plan().unwrap().adjacency_preload_bytes, 0);
+        let mut filter = Vec::new();
+        RoaringTreemap::from_iter(ids.into_iter().map(|id| id as u64))
+            .serialize_into(&mut filter)
+            .unwrap();
+        b.search(
+            &data[..8],
+            VectorSearchParams::with_l_search(1, 200),
+            Some(&filter),
+        )
+        .unwrap();
+        let warm = reader.read_plan().unwrap();
+        assert!(warm.adjacency_preload_bytes > 0);
+        assert_eq!(warm.graph_beam_width, cold.graph_beam_width);
+        let late = reader.concurrent_searcher().unwrap().unwrap();
+        for ((q, p), expected) in queries().zip(before) {
+            assert_eq!(a.search(q, p, None).unwrap(), expected);
+            assert_eq!(reader.search(q, p).unwrap(), expected);
+            assert_eq!(late.search(q, p, None).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn unfiltered_searches_reuse_one_prefix_after_dropping_the_reader() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+        let (bytes, data, _) = broad_filter_fixture();
+        let header = crate::diskann_io::DiskAnnHeader::decode(&bytes[..256]).unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let input = HintedReader::<2_000_000>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: reads.clone(),
+        });
+        let mut reader =
+            VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
+                .unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        let query = || {
+            searcher
+                .search(&data[..8], VectorSearchParams::with_l_search(1, 200), None)
+                .unwrap()
+        };
+        let first = query();
+        for _ in 0..3 {
+            assert_eq!(query(), first);
+        }
+        assert_eq!(
+            reader.read_plan().unwrap().adjacency_preload_bytes as u64,
+            header.sections.adjacency.length
+        );
+        drop(reader);
+        for _ in 0..3 {
+            assert_eq!(query(), first);
+        }
+        assert_eq!(
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(offset, _)| offset == header.sections.adjacency.offset)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn shared_search_releases_local_raw_pages_including_retained_workers() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+
+        let (bytes, data, _) = broad_filter_fixture();
+        let input = HintedReader::<100>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: Arc::default(),
+        });
+        let mut reader =
+            VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(42_777))
+                .unwrap();
+        reader.optimize_for_search().unwrap();
+        let filter = |id: u64| {
+            let mut bytes = Vec::new();
+            RoaringTreemap::from_iter([id])
+                .serialize_into(&mut bytes)
+                .unwrap();
+            bytes
+        };
+        let query = &data[..8];
+        let params = VectorSearchParams::with_l_search(1, 200);
+        let VectorIndexReader::DiskAnn(parent) = &mut reader else {
+            unreachable!()
+        };
+        let mut worker = parent.try_clone_for_filtered_search().unwrap().unwrap();
+        for session in [&mut *parent, &mut worker] {
+            session
+                .search_with_roaring_filter(query, 1, 200, &filter(1000))
+                .unwrap();
+            assert!(!session.query_scratch.vector_windows.is_empty());
+        }
+        parent.batch_workers.push(worker);
+
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        let VectorIndexReader::DiskAnn(parent) = &mut reader else {
+            unreachable!()
+        };
+        assert!(parent.query_scratch.vector_windows.is_empty());
+        let worker = &mut parent.batch_workers[0];
+        assert!(worker.query_scratch.vector_windows.is_empty());
+        worker
+            .search_with_roaring_filter(query, 1, 200, &filter(1256))
+            .unwrap();
+        assert!(worker.query_scratch.vector_windows.is_empty());
+
+        for id in [1000, 1256, 1512] {
+            let (ids, _) = reader
+                .search_with_roaring_filter(query, params, &filter(id))
+                .unwrap();
+            assert_eq!(ids, [id as i64]);
+        }
+        for id in [1768, 2024, 2280] {
+            let (ids, _) = searcher.search(query, params, Some(&filter(id))).unwrap();
+            assert_eq!(ids, [id as i64]);
+        }
+        let VectorIndexReader::DiskAnn(parent) = &reader else {
+            unreachable!()
+        };
+        assert!(parent.query_scratch.vector_windows.is_empty());
+    }
+
+    #[test]
+    fn shared_broad_filters_publish_one_prefix_and_sparse_filters_do_not_preload() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+        let (bytes, data, ids) = broad_filter_fixture();
+        let header = crate::diskann_io::DiskAnnHeader::decode(&bytes[..256]).unwrap();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let input = HintedReader::<100>(CloneCountingReader {
+            bytes: bytes.into(),
+            clone_count: Arc::default(),
+            reads: reads.clone(),
+        });
+        let mut reader =
+            VectorIndexReader::open_with_options(input, VectorIndexReaderOptions::new(1 << 20))
+                .unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        let prefix_reads = || {
+            reads
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|&&(offset, _)| offset == header.sections.adjacency.offset)
+                .count()
+        };
+        let mut filter = Vec::new();
+        RoaringTreemap::from_iter([1000_u64])
+            .serialize_into(&mut filter)
+            .unwrap();
+        let params = VectorSearchParams::with_l_search(10, 200);
+        searcher.search(&data[..8], params, Some(&filter)).unwrap();
+        assert_eq!(prefix_reads(), 0);
+        assert_eq!(reader.read_plan().unwrap().adjacency_preload_bytes, 0);
+        filter.clear();
+        RoaringTreemap::from_iter(ids.into_iter().map(|id| id as u64))
+            .serialize_into(&mut filter)
+            .unwrap();
+        for _ in 0..3 {
+            let result = searcher.search(&data[..8], params, Some(&filter)).unwrap();
+            assert_eq!(result.0[0], 1000);
+            assert_eq!(prefix_reads(), 1);
+        }
+        reader.optimize_for_search().unwrap();
+        assert_eq!(prefix_reads(), 1);
+        assert_eq!(
+            reader.read_plan().unwrap().adjacency_preload_bytes,
+            DISKANN_PAGE_SIZE as usize
+        );
+    }
+
+    #[test]
+    fn diskann_broad_random_access_filter_uses_graph_candidate_io() {
+        let (bytes, data, ids) = broad_filter_fixture();
+        let dimension = 8;
+        let indexed_count = ids.len();
         let header = crate::diskann_io::DiskAnnHeader::decode(&bytes[..256]).unwrap();
         let constrained_bytes = bytes.clone();
         let fail_reads = Arc::new(AtomicBool::new(false));

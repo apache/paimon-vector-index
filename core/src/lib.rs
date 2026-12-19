@@ -52,3 +52,6 @@ pub(crate) mod sparse_table;
 pub mod sq;
 pub mod topk;
 pub mod vamana;
+
+#[cfg(test)]
+mod concurrent_search_tests;

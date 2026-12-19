@@ -81,6 +81,10 @@ struct ObservationState {
 pub(crate) struct SearchObservation(Arc<Mutex<ObservationState>>);
 
 impl SearchObservation {
+    pub(crate) const fn backing_bytes() -> usize {
+        crate::memory::shared_mutex_bytes::<ObservationState>()
+    }
+
     pub(crate) fn begin(&self, query_count: usize, diskann: bool) -> SearchCall {
         let mut state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         state.stats = SearchStats {
@@ -135,6 +139,13 @@ impl SearchObservation {
         });
     }
 
+    pub(crate) fn record_list_cache(&self, probes: usize, misses: usize) {
+        self.update(|stats| {
+            stats.cache_hits = stats.cache_hits.saturating_add((probes - misses) as u64);
+            stats.cache_misses = stats.cache_misses.saturating_add(misses as u64);
+        });
+    }
+
     pub(crate) fn record_graph(&self, width: usize) {
         self.update(|stats| {
             stats.initial_width = stats.initial_width.max(width as u64);
@@ -170,6 +181,12 @@ pub(crate) struct ObservedReader<R> {
 }
 
 impl<R> ObservedReader<R> {
+    pub(crate) fn share_preload_with(&mut self, other: &mut Self) {
+        // Each fork has already captured the allocator used for shared data.
+        self.started = true;
+        self.preload.share_with(&mut other.preload);
+    }
+
     pub(crate) fn set_memory_allocator(
         &mut self,
         allocator: Arc<dyn crate::memory::MemoryAllocator>,
@@ -205,18 +222,19 @@ impl<R: SeekRead> ObservedReader<R> {
         &mut self,
         span: crate::preload::ListSpan,
         metadata: usize,
+        resize_cache: impl FnOnce(usize),
     ) -> io::Result<bool> {
         self.started = true;
-        self.preload
-            .load(&mut self.inner, span, metadata, &self.allocator)
+        self.preload.load(
+            &mut self.inner,
+            span,
+            metadata,
+            &self.allocator,
+            resize_cache,
+        )
     }
-}
 
-impl<R: SeekRead> SeekRead for ObservedReader<R> {
-    fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
-        if self.preload.read(ranges)? {
-            return Ok(());
-        }
+    pub(crate) fn pread_source(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
         if !ranges.is_empty() {
             self.started = true;
             self.observation.update(|stats| {
@@ -228,6 +246,15 @@ impl<R: SeekRead> SeekRead for ObservedReader<R> {
             });
         }
         self.inner.pread(ranges)
+    }
+}
+
+impl<R: SeekRead> SeekRead for ObservedReader<R> {
+    fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+        if self.preload.read(ranges)? {
+            return Ok(());
+        }
+        self.pread_source(ranges)
     }
 
     fn try_clone_reader(&self) -> io::Result<Option<Self>> {

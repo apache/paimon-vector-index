@@ -28,6 +28,7 @@ use rand::{Rng, SeedableRng};
 ///
 /// Learns an orthogonal rotation R that minimizes PQ reconstruction error
 /// via alternating Procrustes optimization.
+#[derive(Clone)]
 pub struct OPQMatrix {
     pub d: usize,
     pub m: usize,
