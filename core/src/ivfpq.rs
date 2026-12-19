@@ -1617,7 +1617,7 @@ pub fn search_with_reader_filter<R: SeekRead>(
         .record_ivf(&probe_indices, 0, &reader.list_counts);
 
     let use_precomputed =
-        metric == MetricType::L2 && by_residual && !reader.precomputed_table.is_empty();
+        metric == MetricType::L2 && by_residual && !reader.precomputed_table().is_empty();
     let ip_table = if use_precomputed {
         let mut t = vec![0.0f32; m * ksub];
         reader.pq.compute_inner_product_table(&q, &mut t);
@@ -1725,7 +1725,7 @@ pub fn search_with_reader_filter<R: SeekRead>(
             transposed_codes: reader.transposed_codes,
             pq: &reader.pq,
             quantizer_centroids: &reader.quantizer_centroids,
-            precomputed_table: &reader.precomputed_table,
+            precomputed_table: reader.precomputed_table(),
         };
         let per_list_results = list_data
             .par_iter()
@@ -2356,7 +2356,7 @@ fn reader_sim_table<R: SeekRead>(
         transposed_codes: reader.transposed_codes,
         pq: &reader.pq,
         quantizer_centroids: &reader.quantizer_centroids,
-        precomputed_table: &reader.precomputed_table,
+        precomputed_table: reader.precomputed_table(),
     };
     let mut sim_table = Vec::new();
     fill_reader_sim_table(list_id, &ctx, &mut sim_table);
@@ -2908,7 +2908,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
     let use_precomputed = reuse_mode != IvfPqBatchTableReuseMode::Off
         && metric == MetricType::L2
         && by_residual
-        && !reader.precomputed_table.is_empty()
+        && !reader.precomputed_table().is_empty()
         && reused_query_tables_fit_budget;
     let allow_ephemeral_precomputed = reader.pq.nbits() == 8
         && metric == MetricType::L2
@@ -3086,6 +3086,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
         let loaded_lists_result =
             reader.read_inverted_list_payloads(&unique_lists[batch_start..batch_end]);
         let loaded_lists = end_read_metrics_on_error(reader, loaded_lists_result, timing_enabled)?;
+        let precomputed_table = reader.precomputed_table();
         timing.decode += elapsed_since(read_decode_started);
         let prepare_started = timing_enabled.then(Instant::now);
         let mut list_positions = vec![usize::MAX; reader.nlist];
@@ -3206,7 +3207,7 @@ fn search_batch_reader_filter_with_reuse_mode_and_observer<R: SeekRead>(
                     transposed_codes: reader.transposed_codes,
                     pq: &reader.pq,
                     quantizer_centroids: &reader.quantizer_centroids,
-                    precomputed_table: &reader.precomputed_table,
+                    precomputed_table,
                 };
                 let mut heap = TopKHeap::new(k);
                 let mut scratch = ReaderScanScratch::default();

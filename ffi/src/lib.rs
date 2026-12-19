@@ -360,6 +360,39 @@ pub struct PaimonVindexReadPlan {
     pub memory_budget_bytes: usize,
 }
 
+/// Thread-safe host allocator. Rust retains ctx once on successful validation,
+/// releases it when the last reader/allocation owner disappears, and
+/// invokes free with the exact allocation size/alignment, possibly on another thread.
+/// No callback may throw or unwind across the C ABI. Null allocate means admission denied.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PaimonVindexMemoryAllocator {
+    pub ctx: *mut c_void,
+    pub allocate: Option<unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut u8>,
+    pub free: Option<unsafe extern "C" fn(*mut c_void, *mut u8, usize, usize)>,
+    pub retain: Option<unsafe extern "C" fn(*mut c_void)>,
+    pub release: Option<unsafe extern "C" fn(*mut c_void)>,
+}
+
+struct ForeignAllocator(PaimonVindexMemoryAllocator);
+// Safety is part of the documented C callback contract; context lifetime is
+// retained once, then shared through Rust Arc until all owners are gone.
+unsafe impl Send for ForeignAllocator {}
+unsafe impl Sync for ForeignAllocator {}
+unsafe impl paimon_vindex_core::memory::MemoryAllocator for ForeignAllocator {
+    fn allocate(&self, size: usize, alignment: usize) -> Option<ptr::NonNull<u8>> {
+        ptr::NonNull::new(unsafe { self.0.allocate.unwrap()(self.0.ctx, size, alignment) })
+    }
+    unsafe fn deallocate(&self, p: ptr::NonNull<u8>, size: usize, alignment: usize) {
+        self.0.free.unwrap()(self.0.ctx, p.as_ptr(), size, alignment);
+    }
+}
+impl Drop for ForeignAllocator {
+    fn drop(&mut self) {
+        unsafe { self.0.release.unwrap()(self.0.ctx) };
+    }
+}
+
 pub struct PaimonVindexTrainerHandle {
     inner: Option<VectorIndexTrainer>,
 }
@@ -979,6 +1012,31 @@ pub unsafe extern "C" fn paimon_vindex_reader_open_with_options(
     })
 }
 
+/// Configure the allocator before the first search. Existing reader-options ABI
+/// is unchanged. On failure any retained callback reference is released again.
+#[no_mangle]
+pub unsafe extern "C" fn paimon_vindex_reader_set_memory_allocator(
+    handle: *mut PaimonVindexReaderHandle,
+    allocator: PaimonVindexMemoryAllocator,
+) -> c_int {
+    ffi_status(|| {
+        if allocator.allocate.is_none()
+            || allocator.free.is_none()
+            || allocator.retain.is_none()
+            || allocator.release.is_none()
+        {
+            return Err("all memory allocator callbacks are required".into());
+        }
+        let reader = reader_mut(handle)?;
+        allocator.retain.unwrap()(allocator.ctx);
+        let allocator = std::sync::Arc::new(ForeignAllocator(allocator));
+        reader
+            .inner
+            .set_memory_allocator(allocator)
+            .map_err(|e| e.to_string())
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn paimon_vindex_reader_free(handle: *mut PaimonVindexReaderHandle) {
     if !handle.is_null() {
@@ -1520,6 +1578,80 @@ mod tests {
             destination.copy_from_slice(&state.data[start..end]);
         }
         0
+    }
+
+    #[test]
+    fn ffi_memory_allocator_validation_and_failed_install_balance_context() {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        unsafe extern "C" fn retain(ctx: *mut c_void) {
+            (*(ctx as *const AtomicI64)).fetch_add(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn release(ctx: *mut c_void) {
+            (*(ctx as *const AtomicI64)).fetch_sub(1, Ordering::SeqCst);
+        }
+        unsafe extern "C" fn allocate(_: *mut c_void, _: usize, _: usize) -> *mut u8 {
+            ptr::null_mut()
+        }
+        unsafe extern "C" fn free(_: *mut c_void, _: *mut u8, _: usize, _: usize) {
+            panic!("no successful allocation");
+        }
+        let refs = AtomicI64::new(0);
+        let mut allocator = PaimonVindexMemoryAllocator {
+            ctx: (&refs as *const AtomicI64).cast_mut().cast(),
+            allocate: Some(allocate),
+            free: Some(free),
+            retain: Some(retain),
+            release: Some(release),
+        };
+        let mut index = paimon_vindex_core::ivfflat::IVFFlatIndex::new(2, 1, MetricType::Cosine);
+        index.set_quantizer_centroids(vec![1.0, 0.0]);
+        index.ids = vec![vec![10, 20, 30]];
+        index.vectors = vec![vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0]];
+        let mut data = Vec::new();
+        paimon_vindex_core::ivfflat_io::write_ivfflat_index(
+            &index,
+            &mut paimon_vindex_core::io::PosWriter::new(&mut data),
+        )
+        .unwrap();
+        let mut state = BatchReadState {
+            data,
+            calls: 0,
+            range_count: 0,
+        };
+        let reader = unsafe {
+            paimon_vindex_reader_open(PaimonVindexInputFile {
+                ctx: (&mut state as *mut BatchReadState).cast(),
+                read_ranges_fn: Some(read_ranges),
+                estimated_random_read_latency_nanos: 0,
+                preferred_window_bytes: 0,
+                max_ranges_per_read: 1,
+            })
+        };
+        assert!(!reader.is_null());
+        assert_ne!(
+            unsafe { paimon_vindex_reader_set_memory_allocator(ptr::null_mut(), allocator) },
+            0
+        );
+        assert_eq!(refs.load(Ordering::SeqCst), 0);
+        allocator.free = None;
+        assert_ne!(
+            unsafe { paimon_vindex_reader_set_memory_allocator(reader, allocator) },
+            0
+        );
+        assert_eq!(refs.load(Ordering::SeqCst), 0);
+        allocator.free = Some(free);
+        assert_eq!(
+            unsafe { paimon_vindex_reader_set_memory_allocator(reader, allocator) },
+            0
+        );
+        assert_eq!(refs.load(Ordering::SeqCst), 1);
+        assert_ne!(
+            unsafe { paimon_vindex_reader_set_memory_allocator(reader, allocator) },
+            0
+        );
+        assert_eq!(refs.load(Ordering::SeqCst), 1);
+        unsafe { paimon_vindex_reader_free(reader) };
+        assert_eq!(refs.load(Ordering::SeqCst), 0);
     }
 
     #[test]

@@ -23,6 +23,7 @@ extern "C" {
 #include "paimon_vindex.h"
 }
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <exception>
@@ -609,6 +610,36 @@ private:
     std::shared_ptr<OutputFile> output_;
 };
 
+namespace detail {
+struct MemoryAllocatorContext {
+    const void* reader_context = nullptr;
+    std::atomic<size_t> refs{1};
+    std::function<void*(size_t, size_t)> allocate;
+    std::function<void(void*, size_t, size_t)> free;
+    static void retain(void* ctx) noexcept {
+        static_cast<MemoryAllocatorContext*>(ctx)->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+    static void release(void* ctx) noexcept {
+        auto* self = static_cast<MemoryAllocatorContext*>(ctx);
+        if (self->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) delete self;
+    }
+    static uint8_t* allocate_buffer(void* ctx, size_t bytes, size_t alignment) noexcept {
+        auto* self = static_cast<MemoryAllocatorContext*>(ctx);
+        NativeCallbackScope scope(self->reader_context);
+        try {
+            return static_cast<uint8_t*>(self->allocate(bytes, alignment));
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    static void free_buffer(void* ctx, uint8_t* ptr, size_t bytes, size_t alignment) noexcept {
+        auto* self = static_cast<MemoryAllocatorContext*>(ctx);
+        NativeCallbackScope scope(self->reader_context);
+        self->free(ptr, bytes, alignment);
+    }
+};
+} // namespace detail
+
 class Reader {
 public:
     explicit Reader(InputFile input)
@@ -660,6 +691,23 @@ public:
     ~Reader() {
         std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
         if (handle_) paimon_vindex_reader_free(handle_);
+    }
+
+    // Install before first search. Callbacks must be thread-safe; free must not
+    // throw. The reader keeps both callbacks alive until the last buffer is freed.
+    void set_memory_allocator(std::function<void*(size_t, size_t)> allocate,
+                              std::function<void(void*, size_t, size_t)> free) {
+        if (!allocate || !free) throw Error("memory allocator callbacks are required");
+        std::lock_guard<detail::NativeHandleMutex> lock(native_handle_mutex_);
+        require_open();
+        using Context = detail::MemoryAllocatorContext;
+        std::unique_ptr<Context, decltype(&Context::release)> ctx(new Context, &Context::release);
+        ctx->reader_context = input_.get();
+        ctx->allocate = std::move(allocate);
+        ctx->free = std::move(free);
+        PaimonVindexMemoryAllocator raw{ctx.get(), &Context::allocate_buffer,
+                                       &Context::free_buffer, &Context::retain, &Context::release};
+        check(paimon_vindex_reader_set_memory_allocator(handle_, raw));
     }
 
     Metadata metadata() const {

@@ -29,6 +29,7 @@ use crate::diskann::{
 use crate::diskann_search::{DiskAnnQueryScratch, DiskAnnSearchStats};
 use crate::distance::MetricType;
 use crate::io::{ReadRequest, SeekRead, SeekReadCapabilities, SeekWrite};
+use crate::memory::{MemoryAllocator, SharedBuffer};
 use crate::pq::ProductQuantizer;
 use crate::read_options::{
     DeploymentProfile, ReadPlan, ResolvedVectorIndexReaderOptions, VectorIndexReadPlan,
@@ -205,9 +206,9 @@ impl AdjacencyLocator {
 
 #[derive(Debug)]
 struct AdjacencyIndex {
-    block_offsets: Box<[u64]>,
-    relative_offsets: Box<[u16]>,
-    degree_and_flags: Box<[u16]>,
+    block_offsets: SharedBuffer<u64>,
+    relative_offsets: SharedBuffer<u16>,
+    degree_and_flags: SharedBuffer<u16>,
 }
 
 impl AdjacencyIndex {
@@ -245,9 +246,9 @@ impl AdjacencyIndex {
             degree_and_flags.push(locator.degree_and_flags);
         }
         Ok(Self {
-            block_offsets: block_offsets.into_boxed_slice(),
-            relative_offsets: relative_offsets.into_boxed_slice(),
-            degree_and_flags: degree_and_flags.into_boxed_slice(),
+            block_offsets: block_offsets.into(),
+            relative_offsets: relative_offsets.into(),
+            degree_and_flags: degree_and_flags.into(),
         })
     }
 
@@ -470,11 +471,15 @@ pub struct DiskAnnIndexReader<R: SeekRead> {
     pub(crate) reader: crate::search_stats::ObservedReader<R>,
     pub header: DiskAnnHeader,
     resident: Option<Arc<DiskAnnResidentData>>,
+    resident_plan: ResidentPlan,
     options: ResolvedVectorIndexReaderOptions,
     read_capabilities: SeekReadCapabilities,
     effective_read_tier: DeploymentProfile,
     random_read_latency: Duration,
-    hot_adjacency: Arc<[u8]>,
+    hot_adjacency: SharedBuffer<u8>,
+    // A completed admission decision (including rejection) is inherited by query clones.
+    adjacency_preload_checked: bool,
+    allocator: Option<Arc<dyn MemoryAllocator>>,
     pub(crate) transient_adjacency: Option<Arc<Vec<u8>>>,
     row_id_order: Arc<Mutex<RowIdOrderState>>,
     pub(crate) query_scratch: Box<DiskAnnQueryScratch>,
@@ -486,7 +491,7 @@ pub struct DiskAnnIndexReader<R: SeekRead> {
 struct DiskAnnResidentData {
     pq: ProductQuantizer,
     row_ids: RowIdStorage,
-    pq_codes: Vec<u8>,
+    pq_codes: SharedBuffer<u8>,
     adjacency_index: AdjacencyIndex,
     adjacency_validation: AdjacencyValidationCache,
     adjacency_cache: SharedWindowCache,
@@ -600,7 +605,7 @@ impl OffsetLru {
 }
 
 pub(crate) enum SharedWindowCacheLookup {
-    Hit(Arc<Vec<u8>>),
+    Hit(Arc<SharedBuffer<u8>>),
     Reserved,
     Loading,
 }
@@ -613,7 +618,7 @@ pub(crate) struct CacheLockMetrics {
 
 #[derive(Clone)]
 struct SharedWindowCacheEntry {
-    payload: Arc<Vec<u8>>,
+    payload: Arc<SharedBuffer<u8>>,
     retained_bytes: usize,
 }
 
@@ -633,8 +638,12 @@ struct SharedWindowCacheShard {
 const SHARED_WINDOW_CACHE_SHARDS: usize = 16;
 const MAX_SHARED_READ_WINDOW_BYTES: usize = 64 * 1024;
 
+// Evictions, lock metrics and the buffer to use for the current query.
+type WindowPublication = (usize, CacheLockMetrics, Arc<SharedBuffer<u8>>);
+
 pub(crate) struct SharedWindowCache {
     shards: Box<[SharedWindowCacheShard]>,
+    allocator: Option<Arc<dyn MemoryAllocator>>,
 }
 
 struct AdjacencyCacheLoan<'a> {
@@ -687,6 +696,12 @@ impl Drop for AdjacencyCacheLoan<'_> {
 }
 
 impl SharedWindowCache {
+    fn with_allocator(capacity_bytes: usize, allocator: Option<Arc<dyn MemoryAllocator>>) -> Self {
+        let mut cache = Self::new(capacity_bytes);
+        cache.allocator = allocator;
+        cache
+    }
+
     fn new(capacity_bytes: usize) -> Self {
         Self::new_with_max_shards(capacity_bytes, SHARED_WINDOW_CACHE_SHARDS)
     }
@@ -713,7 +728,10 @@ impl SharedWindowCache {
             })
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        Self { shards }
+        Self {
+            shards,
+            allocator: None,
+        }
     }
 
     fn shard_index(&self, offset: u64) -> usize {
@@ -753,6 +771,8 @@ impl SharedWindowCache {
             shard
                 .capacity_bytes
                 .store(shard_capacity, AtomicOrdering::Relaxed);
+            // Declare before the lock so host frees run after it is released.
+            let mut discarded = Vec::new();
             let (mut state, _) = Self::lock_state(shard)?;
             while state.retained_bytes > shard_capacity {
                 let Some(oldest) = state.recency.pop_oldest() else {
@@ -761,6 +781,7 @@ impl SharedWindowCache {
                 if let Some(evicted) = state.entries.remove(&oldest) {
                     state.retained_bytes =
                         state.retained_bytes.saturating_sub(evicted.retained_bytes);
+                    discarded.push(evicted);
                 }
             }
             if shard_capacity == 0 {
@@ -807,13 +828,14 @@ impl SharedWindowCache {
         length: usize,
     ) -> io::Result<(SharedWindowCacheLookup, CacheLockMetrics)> {
         let shard = self.shard(offset);
+        let _discarded;
         let (mut state, metrics) = Self::lock_state(shard)?;
         if let Some(entry) = state.entries.get(&offset).cloned() {
             if entry.payload.len() == length {
                 state.recency.touch(offset);
                 return Ok((SharedWindowCacheLookup::Hit(entry.payload), metrics));
             }
-            state.entries.remove(&offset);
+            _discarded = state.entries.remove(&offset);
             state.recency.remove(offset);
             state.retained_bytes = state.retained_bytes.saturating_sub(entry.retained_bytes);
         }
@@ -826,45 +848,63 @@ impl SharedWindowCache {
     pub(crate) fn publish(
         &self,
         offset: u64,
-        payload: Arc<Vec<u8>>,
-    ) -> io::Result<(usize, CacheLockMetrics)> {
+        payload: Arc<SharedBuffer<u8>>,
+    ) -> io::Result<WindowPublication> {
         self.publish_with_overhead(offset, payload, 0)
     }
 
     pub(crate) fn publish_with_overhead(
         &self,
         offset: u64,
-        payload: Arc<Vec<u8>>,
+        mut payload: Arc<SharedBuffer<u8>>,
         overhead_bytes: usize,
-    ) -> io::Result<(usize, CacheLockMetrics)> {
+    ) -> io::Result<WindowPublication> {
+        // Run the host callback outside the shard lock. Return the same buffer
+        // to the query so an admitted window has only one backing allocation.
         let shard = self.shard(offset);
+        let host_managed = self.allocator.is_some();
+        let admitted = !host_managed
+            || (payload.len().saturating_add(overhead_bytes)
+                <= shard.capacity_bytes.load(AtomicOrdering::Relaxed)
+                && Arc::make_mut(&mut payload)
+                    .retain_with(&self.allocator)
+                    .is_ok());
+        let mut discarded = Vec::new();
         let (mut state, metrics) = Self::lock_state(shard)?;
         state.loading.remove(&offset);
+        // The budget may have shrunk during the callback. An oversized window
+        // can still serve the query without evicting otherwise usable pages.
+        let capacity_bytes = shard.capacity_bytes.load(AtomicOrdering::Relaxed);
         let retained_bytes = payload.capacity().saturating_add(overhead_bytes);
+        if !admitted || (host_managed && retained_bytes > capacity_bytes) {
+            shard.waiters.notify_all();
+            return Ok((0, metrics, payload));
+        }
         if let Some(previous) = state.entries.insert(
             offset,
             SharedWindowCacheEntry {
-                payload,
+                payload: Arc::clone(&payload),
                 retained_bytes,
             },
         ) {
             state.retained_bytes = state.retained_bytes.saturating_sub(previous.retained_bytes);
+            discarded.push(previous);
         }
         state.retained_bytes = state.retained_bytes.saturating_add(retained_bytes);
         state.recency.touch(offset);
         let mut evictions = 0usize;
-        let capacity_bytes = shard.capacity_bytes.load(AtomicOrdering::Relaxed);
         while state.retained_bytes > capacity_bytes {
             let Some(oldest) = state.recency.pop_oldest() else {
                 break;
             };
             if let Some(evicted) = state.entries.remove(&oldest) {
                 state.retained_bytes = state.retained_bytes.saturating_sub(evicted.retained_bytes);
+                discarded.push(evicted);
                 evictions = evictions.saturating_add(1);
             }
         }
         shard.waiters.notify_all();
-        Ok((evictions, metrics))
+        Ok((evictions, metrics, payload))
     }
 
     pub(crate) fn cancel(&self, offsets: &[u64]) -> io::Result<CacheLockMetrics> {
@@ -885,7 +925,7 @@ impl SharedWindowCache {
         offset: u64,
         length: usize,
         deadline: Instant,
-    ) -> io::Result<(Option<Arc<Vec<u8>>>, CacheLockMetrics)> {
+    ) -> io::Result<(Option<Arc<SharedBuffer<u8>>>, CacheLockMetrics)> {
         let shard = self.shard(offset);
         let (state, metrics) = Self::lock_state(shard)?;
         // ThreadPool::install may run another query on the loader's thread
@@ -1066,12 +1106,12 @@ impl Drop for AdjacencyValidationClaim<'_> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RowIdStorage {
-    Raw(Vec<i64>),
+    Raw(SharedBuffer<i64>),
     ForBitPacked {
         base: i64,
         bit_width: u8,
         count: usize,
-        payload: Vec<u8>,
+        payload: SharedBuffer<u8>,
     },
 }
 
@@ -1105,7 +1145,7 @@ impl RowIdStorage {
                 .try_reserve_exact(count)
                 .map_err(|_| invalid_input("DiskANN raw row-ID allocation failed"))?;
             row_ids.extend((0..count).map(row_id_at));
-            return Ok(Self::Raw(row_ids));
+            return Ok(Self::Raw(row_ids.into()));
         }
 
         let payload_len = packed_row_id_payload_len(count, bit_width)?;
@@ -1124,7 +1164,7 @@ impl RowIdStorage {
             base,
             bit_width,
             count,
-            payload,
+            payload: payload.into(),
         })
     }
 
@@ -1417,7 +1457,7 @@ fn decode_row_id_section(bytes: &[u8], expected_count: usize) -> io::Result<RowI
             row_ids.extend(payload.chunks_exact(8).map(|value| {
                 i64::from_le_bytes(value.try_into().expect("validated eight-byte row ID"))
             }));
-            RowIdStorage::Raw(row_ids)
+            RowIdStorage::Raw(row_ids.into())
         }
         ROW_ID_ENCODING_FOR_BITPACK => {
             let mut packed = Vec::new();
@@ -1429,7 +1469,7 @@ fn decode_row_id_section(bytes: &[u8], expected_count: usize) -> io::Result<RowI
                 base: header.base,
                 bit_width: header.bit_width,
                 count: header.count,
-                payload: packed,
+                payload: packed.into(),
             }
         }
         _ => unreachable!("row-ID encoding was validated"),
@@ -1442,7 +1482,8 @@ fn decode_row_id_section(bytes: &[u8], expected_count: usize) -> io::Result<RowI
 enum RowIdOrderState {
     #[default]
     NotLoaded,
-    Loaded(Arc<[u32]>),
+    Loading,
+    Loaded(SharedBuffer<u32>),
     UnavailableByBudget,
 }
 
@@ -1478,9 +1519,10 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             measured_header_read_latency.max(Duration::from_nanos(1))
         };
         let effective_read_tier = classify_read_tier(random_read_latency);
+        let resident_plan = resident_plan(&header, options.memory_budget_bytes)?;
         let options = options.resolve_cache_budgets(
             effective_read_tier,
-            resident_steady_bytes(&header)?,
+            resident_plan.steady_bytes,
             usize::try_from(header.sections.adjacency.length).unwrap_or(usize::MAX),
             usize::try_from(header.sections.vectors.length).unwrap_or(usize::MAX),
         );
@@ -1488,11 +1530,14 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             reader: crate::search_stats::ObservedReader::new(reader),
             header,
             resident: None,
+            resident_plan,
             options,
             read_capabilities,
             effective_read_tier,
             random_read_latency,
-            hot_adjacency: Arc::from([]),
+            hot_adjacency: SharedBuffer::default(),
+            adjacency_preload_checked: false,
+            allocator: None,
             transient_adjacency: None,
             row_id_order: Arc::new(Mutex::new(RowIdOrderState::NotLoaded)),
             query_scratch: Box::default(),
@@ -1500,6 +1545,17 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             batch_workers: Vec::new(),
             calibrated_l_search: None,
         })
+    }
+
+    pub(crate) fn set_memory_allocator(
+        &mut self,
+        allocator: Arc<dyn MemoryAllocator>,
+    ) -> io::Result<()> {
+        if self.allocator.is_some() || self.resident.is_some() {
+            return Err(invalid_input("install one allocator before DiskANN warmup"));
+        }
+        self.allocator = Some(allocator);
+        Ok(())
     }
 
     pub fn ensure_resident(&mut self) -> io::Result<()> {
@@ -1514,19 +1570,39 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             )));
         }
 
-        let (pq, row_ids, pq_codes, adjacency_index) =
-            read_resident_sections(&mut self.reader, &self.header)?;
+        let (mut pq, mut row_ids, pq_codes, mut adjacency_index) =
+            read_resident_sections(&mut self.reader, &self.header, &self.allocator)?;
+        pq.set_transpose_caching(self.resident_plan.cache_transpose);
         validate_pq_code_padding(&self.header, &pq_codes)?;
         let adjacency_validation =
             AdjacencyValidationCache::new(adjacency_page_count(&self.header)?)?;
+        let mut pq_codes: SharedBuffer<u8> = pq_codes.into();
+        pq_codes.retain_with(&self.allocator)?;
+        match &mut row_ids {
+            RowIdStorage::Raw(ids) => ids.retain_with(&self.allocator)?,
+            RowIdStorage::ForBitPacked { payload, .. } => payload.retain_with(&self.allocator)?,
+        }
+        adjacency_index.block_offsets.retain_with(&self.allocator)?;
+        adjacency_index
+            .relative_offsets
+            .retain_with(&self.allocator)?;
+        adjacency_index
+            .degree_and_flags
+            .retain_with(&self.allocator)?;
         self.resident = Some(Arc::new(DiskAnnResidentData {
             pq,
             row_ids,
             pq_codes,
             adjacency_index,
             adjacency_validation,
-            adjacency_cache: SharedWindowCache::new(self.options.adjacency_cache_bytes),
-            raw_vector_cache: SharedWindowCache::new(self.options.raw_vector_cache_bytes),
+            adjacency_cache: SharedWindowCache::with_allocator(
+                self.options.adjacency_cache_bytes,
+                self.allocator.clone(),
+            ),
+            raw_vector_cache: SharedWindowCache::with_allocator(
+                self.options.raw_vector_cache_bytes,
+                self.allocator.clone(),
+            ),
         }));
         Ok(())
     }
@@ -1568,6 +1644,10 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         Ok(&self.resident()?.adjacency_cache)
     }
 
+    pub(crate) fn has_host_allocator(&self) -> bool {
+        self.allocator.is_some()
+    }
+
     pub(crate) fn raw_vector_cache(&self) -> io::Result<&SharedWindowCache> {
         Ok(&self.resident()?.raw_vector_cache)
     }
@@ -1603,11 +1683,13 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
                 .len()
                 .checked_mul(size_of::<u32>())
                 .ok_or_else(|| invalid_data("DiskANN row-ID order size overflows usize"))?,
-            RowIdOrderState::NotLoaded | RowIdOrderState::UnavailableByBudget => 0,
+            RowIdOrderState::NotLoaded
+            | RowIdOrderState::Loading
+            | RowIdOrderState::UnavailableByBudget => 0,
         })
     }
 
-    pub(crate) fn ensure_row_id_order(&mut self) -> io::Result<Option<Arc<[u32]>>> {
+    pub(crate) fn ensure_row_id_order(&mut self) -> io::Result<Option<SharedBuffer<u32>>> {
         self.ensure_resident()?;
         let mut state = self
             .row_id_order
@@ -1615,46 +1697,83 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             .map_err(|_| invalid_data("DiskANN row-ID lookup state is poisoned"))?;
         match &*state {
             RowIdOrderState::Loaded(order) => return Ok(Some(order.clone())),
-            RowIdOrderState::UnavailableByBudget => return Ok(None),
-            RowIdOrderState::NotLoaded => {}
+            // A storage adapter can run another query on the loader's worker.
+            // Let that query scan the resident row IDs instead of waiting for us.
+            RowIdOrderState::Loading | RowIdOrderState::UnavailableByBudget => return Ok(None),
+            RowIdOrderState::NotLoaded => *state = RowIdOrderState::Loading,
         }
-        let peak_bytes = row_id_order_peak_bytes(&self.header, self.hot_adjacency.len())?;
+        drop(state);
+        let result = self.load_row_id_order();
+        let mut state = self
+            .row_id_order
+            .lock()
+            .map_err(|_| invalid_data("DiskANN row-ID lookup state is poisoned"))?;
+        *state = match &result {
+            Ok(Some(order)) => RowIdOrderState::Loaded(order.clone()),
+            Ok(None) => RowIdOrderState::UnavailableByBudget,
+            Err(_) => RowIdOrderState::NotLoaded,
+        };
+        result
+    }
+
+    fn load_row_id_order(&mut self) -> io::Result<Option<SharedBuffer<u32>>> {
+        let peak_bytes = row_id_order_peak_bytes(
+            &self.header,
+            self.resident_plan.steady_bytes,
+            self.hot_adjacency.len(),
+        )?;
         if peak_bytes > self.options.max_resident_bytes {
-            *state = RowIdOrderState::UnavailableByBudget;
             return Ok(None);
         }
         // Reserve the decode peak before allocating the immutable lookup.
         // Cache hits remain lock-free with respect to this budget operation;
         // only cache publication reads the adjusted capacity.
         self.resize_shared_cache_budgets(self.options.max_resident_bytes - peak_bytes)?;
-        let order = read_u32_section(
-            &mut self.reader,
-            self.header.sections.row_id_order,
-            "row-ID order",
-        )?;
-        validate_row_id_order(&self.resident()?.row_ids, &order)?;
-        let order: Arc<[u32]> = Arc::from(order);
-        *state = RowIdOrderState::Loaded(order.clone());
-        let steady_with_order = resident_steady_bytes(&self.header)?
+        let resident = self
+            .resident
+            .as_ref()
+            .expect("resident sections were loaded");
+        let loaded = (|| -> io::Result<Option<SharedBuffer<u32>>> {
+            let order = read_u32_section(
+                &mut self.reader,
+                self.header.sections.row_id_order,
+                "row-ID order",
+            )?;
+            validate_row_id_order(&resident.row_ids, &order)?;
+            let mut order: SharedBuffer<u32> = order.into();
+            if let Err(error) = order.retain_with(&self.allocator) {
+                if error.kind() != io::ErrorKind::OutOfMemory {
+                    return Err(error);
+                }
+                return Ok(None);
+            }
+            Ok(Some(order))
+        })();
+        // The decode reservation is temporary, including on allocation denial or
+        // I/O/validation failure. Only a successfully retained lookup consumes capacity.
+        let order_bytes = loaded
+            .as_ref()
+            .ok()
+            .and_then(Option::as_ref)
+            .map_or(0, |order| std::mem::size_of_val(&**order));
+        let steady_bytes = self
+            .resident_plan
+            .steady_bytes
             .checked_add(self.hot_adjacency.len())
-            .and_then(|bytes| {
-                order
-                    .len()
-                    .checked_mul(size_of::<u32>())
-                    .and_then(|order_bytes| bytes.checked_add(order_bytes))
-            })
+            .and_then(|bytes| bytes.checked_add(order_bytes))
             .ok_or_else(|| invalid_data("DiskANN filtered resident size overflows usize"))?;
         self.resize_shared_cache_budgets(
-            self.options
-                .max_resident_bytes
-                .saturating_sub(steady_with_order),
+            self.options.max_resident_bytes.saturating_sub(steady_bytes),
         )?;
-        Ok(Some(order))
+        loaded
     }
 
     pub fn optimize_for_search(&mut self) -> io::Result<()> {
         self.ensure_resident()?;
-        if self.options.adjacency_preload_bytes == 0 || !self.hot_adjacency.is_empty() {
+        if self.adjacency_preload_checked
+            || self.options.adjacency_preload_bytes == 0
+            || !self.hot_adjacency.is_empty()
+        {
             return Ok(());
         }
         let adjacency = self.header.sections.adjacency;
@@ -1670,7 +1789,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         let available_bytes = self
             .options
             .max_resident_bytes
-            .saturating_sub(resident_steady_bytes(&self.header)?)
+            .saturating_sub(self.resident_plan.steady_bytes)
             .saturating_sub(row_id_order_bytes);
         let mut preload_len = requested_len.min(available_bytes);
         if preload_len < adjacency.length as usize {
@@ -1679,34 +1798,48 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         }
         if preload_len == 0 {
             self.resize_shared_cache_budgets(available_bytes)?;
+            self.adjacency_preload_checked = true;
             return Ok(());
         }
         self.resize_shared_cache_budgets(available_bytes.saturating_sub(preload_len))?;
-        let mut payload = vec![0u8; preload_len];
-        self.reader
-            .pread(&mut [ReadRequest::new(adjacency.offset, &mut payload)])
-            .map_err(|error| map_read_error(error, "adjacency preload"))?;
-        let payload: Arc<[u8]> = Arc::from(payload);
-        let resident = self
-            .resident
-            .as_ref()
-            .expect("resident sections were loaded before adjacency preload");
-        payload
-            .par_chunks_exact(DISKANN_PAGE_SIZE as usize)
-            .enumerate()
-            .try_for_each(|(page_index, page)| {
-                resident
-                    .adjacency_validation
-                    .get_or_validate(page_index, || {
-                        validate_adjacency_page_payload(
-                            &self.header,
-                            &resident.adjacency_index,
-                            page_index,
-                            page,
-                        )
-                    })
-            })?;
-        self.hot_adjacency = payload;
+        let mut preload_started = false;
+        let payload = SharedBuffer::try_init_with(preload_len, 0u8, &self.allocator, |payload| {
+            preload_started = true;
+            self.reader
+                .pread(&mut [ReadRequest::new(adjacency.offset, payload)])
+                .map_err(|error| map_read_error(error, "adjacency preload"))?;
+            let resident = self
+                .resident
+                .as_ref()
+                .expect("resident sections were loaded before adjacency preload");
+            payload
+                .par_chunks_exact(DISKANN_PAGE_SIZE as usize)
+                .enumerate()
+                .try_for_each(|(page_index, page)| {
+                    resident
+                        .adjacency_validation
+                        .get_or_validate(page_index, || {
+                            validate_adjacency_page_payload(
+                                &self.header,
+                                &resident.adjacency_index,
+                                page_index,
+                                page,
+                            )
+                        })
+                })
+        });
+        match payload {
+            Ok(payload) => self.hot_adjacency = payload,
+            Err(error) => {
+                self.resize_shared_cache_budgets(available_bytes)?;
+                if preload_started || error.kind() != io::ErrorKind::OutOfMemory {
+                    // Storage failures (including I/O OutOfMemory) remain retryable; only a completed admission
+                    // decision is inherited by future query clones.
+                    return Err(error);
+                }
+            }
+        }
+        self.adjacency_preload_checked = true;
         Ok(())
     }
 
@@ -1883,12 +2016,15 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
             reader,
             header: self.header.clone(),
             resident: self.resident.clone(),
+            resident_plan: self.resident_plan,
             options: self.options,
             read_capabilities: self.read_capabilities,
             effective_read_tier: self.effective_read_tier,
             random_read_latency: self.random_read_latency,
             hot_adjacency: self.hot_adjacency.clone(),
             transient_adjacency: None,
+            adjacency_preload_checked: self.adjacency_preload_checked,
+            allocator: self.allocator.clone(),
             row_id_order: self.row_id_order.clone(),
             query_scratch: Box::default(),
             last_search_stats: DiskAnnSearchStats::default(),
@@ -1900,6 +2036,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
     pub(crate) fn refresh_shared_state_from(&mut self, source: &Self) {
         self.header = source.header.clone();
         self.resident = source.resident.clone();
+        self.resident_plan = source.resident_plan;
         self.options = source.options;
         self.read_capabilities = source.read_capabilities;
         self.effective_read_tier = source.effective_read_tier;
@@ -1907,6 +2044,7 @@ impl<R: SeekRead> DiskAnnIndexReader<R> {
         self.calibrated_l_search = source.calibrated_l_search;
         self.hot_adjacency = source.hot_adjacency.clone();
         self.transient_adjacency = None;
+        self.adjacency_preload_checked = source.adjacency_preload_checked;
         self.row_id_order = source.row_id_order.clone();
     }
 
@@ -2869,6 +3007,29 @@ fn resident_peak_bytes(header: &DiskAnnHeader) -> io::Result<usize> {
         .max(steady))
 }
 
+#[derive(Clone, Copy)]
+struct ResidentPlan {
+    steady_bytes: usize,
+    cache_transpose: bool,
+}
+
+// The transpose is lazy, but can outlive the query that builds it. Reserve it
+// once, before dividing the rest among the graph prefix and both page caches.
+// Keep the mandatory decode peak independent of this optional allocation.
+fn resident_plan(header: &DiskAnnHeader, budget: usize) -> io::Result<ResidentPlan> {
+    let required = resident_steady_bytes(header)?;
+    let transpose = pq_centroid_bytes(header)?;
+    let cache_transpose = transpose <= budget.saturating_sub(required);
+    Ok(ResidentPlan {
+        steady_bytes: if cache_transpose {
+            required + transpose
+        } else {
+            required
+        },
+        cache_transpose,
+    })
+}
+
 fn resident_steady_bytes(header: &DiskAnnHeader) -> io::Result<usize> {
     let pq_norms = (header.pq_m as usize)
         .checked_mul(diskann_pq_ksub(header.pq_bits)?)
@@ -2903,13 +3064,16 @@ fn decoded_pq_codebook_bytes(header: &DiskAnnHeader) -> io::Result<usize> {
         .checked_add(1)
         .and_then(|count| count.checked_mul(size_of::<usize>()))
         .ok_or_else(|| invalid_data("DiskANN decoded PQ offset size overflows usize"))?;
-    let centroids = (header.dimension as usize)
+    offsets
+        .checked_add(pq_centroid_bytes(header)?)
+        .ok_or_else(|| invalid_data("DiskANN decoded PQ codebook size overflows usize"))
+}
+
+fn pq_centroid_bytes(header: &DiskAnnHeader) -> io::Result<usize> {
+    (header.dimension as usize)
         .checked_mul(diskann_pq_ksub(header.pq_bits)?)
         .and_then(|count| count.checked_mul(size_of::<f32>()))
-        .ok_or_else(|| invalid_data("DiskANN decoded PQ centroid size overflows usize"))?;
-    offsets
-        .checked_add(centroids)
-        .ok_or_else(|| invalid_data("DiskANN decoded PQ codebook size overflows usize"))
+        .ok_or_else(|| invalid_data("DiskANN decoded PQ centroid size overflows usize"))
 }
 
 fn adjacency_page_count(header: &DiskAnnHeader) -> io::Result<usize> {
@@ -2934,21 +3098,20 @@ fn resident_row_id_bytes(header: &DiskAnnHeader) -> io::Result<usize> {
         .ok_or_else(|| invalid_data("DiskANN row-ID section header is truncated"))
 }
 
-fn row_id_order_peak_bytes(header: &DiskAnnHeader, hot_adjacency: usize) -> io::Result<usize> {
+fn row_id_order_peak_bytes(
+    header: &DiskAnnHeader,
+    steady_bytes: usize,
+    hot_adjacency: usize,
+) -> io::Result<usize> {
     let order = section_len_usize(header.sections.row_id_order, "row-ID order")?;
     let scratch = order.min(DISKANN_RESIDENT_DECODE_BUFFER_SIZE);
-    [
-        resident_steady_bytes(header)?,
-        hot_adjacency,
-        order,
-        scratch,
-    ]
-    .into_iter()
-    .try_fold(0usize, |total, bytes| {
-        total
-            .checked_add(bytes)
-            .ok_or_else(|| invalid_data("DiskANN row-ID lookup peak size overflows usize"))
-    })
+    [steady_bytes, hot_adjacency, order, scratch]
+        .into_iter()
+        .try_fold(0usize, |total, bytes| {
+            total
+                .checked_add(bytes)
+                .ok_or_else(|| invalid_data("DiskANN row-ID lookup peak size overflows usize"))
+        })
 }
 
 fn validate_row_id_order(row_ids: &RowIdStorage, order: &[u32]) -> io::Result<()> {
@@ -3033,9 +3196,9 @@ fn decode_adjacency_index(bytes: &[u8], header: &DiskAnnHeader) -> io::Result<Ad
         )
     }));
     let index = AdjacencyIndex {
-        block_offsets: block_offsets.into_boxed_slice(),
-        relative_offsets: relative_offsets.into_boxed_slice(),
-        degree_and_flags: degree_and_flags.into_boxed_slice(),
+        block_offsets: block_offsets.into(),
+        relative_offsets: relative_offsets.into(),
+        degree_and_flags: degree_and_flags.into(),
     };
     validate_adjacency_index(header, &index)?;
     Ok(index)
@@ -3159,7 +3322,11 @@ fn section_len_usize(section: SectionRange, name: &str) -> io::Result<usize> {
         .map_err(|_| invalid_data(format!("DiskANN {} section exceeds usize", name)))
 }
 
-fn decode_pq_codebook(bytes: &[u8], header: &DiskAnnHeader) -> io::Result<ProductQuantizer> {
+fn decode_pq_codebook(
+    bytes: &[u8],
+    header: &DiskAnnHeader,
+    allocator: &Option<Arc<dyn MemoryAllocator>>,
+) -> io::Result<ProductQuantizer> {
     if bytes.len() < PQ_CODEBOOK_HEADER_SIZE {
         return Err(invalid_data("DiskANN PQ codebook header is truncated"));
     }
@@ -3217,8 +3384,7 @@ fn decode_pq_codebook(bytes: &[u8], header: &DiskAnnHeader) -> io::Result<Produc
         }
         centroids.push(value);
     }
-    pq.try_set_centroids(centroids)
-        .map_err(|_| invalid_data("DiskANN PQ norms allocation failed"))?;
+    pq.try_set_centroids_with_allocator(centroids, allocator)?;
     if !pq.has_valid_layout() {
         return Err(invalid_data("invalid DiskANN PQ codebook layout"));
     }
@@ -3241,13 +3407,13 @@ fn decode_row_id_section_owned(
             row_ids.extend(payload.chunks_exact(8).map(|value| {
                 i64::from_le_bytes(value.try_into().expect("validated eight-byte row ID"))
             }));
-            RowIdStorage::Raw(row_ids)
+            RowIdStorage::Raw(row_ids.into())
         }
         ROW_ID_ENCODING_FOR_BITPACK => RowIdStorage::ForBitPacked {
             base: header.base,
             bit_width: header.bit_width,
             count: header.count,
-            payload,
+            payload: payload.into(),
         },
         _ => unreachable!("row-ID encoding was validated"),
     };
@@ -3295,6 +3461,7 @@ fn read_u32_section<R: SeekRead>(
 fn read_resident_sections<R: SeekRead>(
     reader: &mut R,
     header: &DiskAnnHeader,
+    allocator: &Option<Arc<dyn MemoryAllocator>>,
 ) -> io::Result<(ProductQuantizer, RowIdStorage, Vec<u8>, AdjacencyIndex)> {
     let sections = [
         (header.sections.codebook, "PQ codebook"),
@@ -3337,6 +3504,7 @@ fn read_resident_sections<R: SeekRead>(
     let pq = decode_pq_codebook(
         &payloads.next().expect("five resident section payloads"),
         header,
+        allocator,
     )?;
     let row_ids = decode_row_id_section_owned(
         payloads.next().expect("five resident section payloads"),
@@ -3520,6 +3688,468 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::thread;
 
+    struct AdmissionAllocator {
+        rejected_size: AtomicUsize,
+        rejections: AtomicUsize,
+        live: AtomicUsize,
+    }
+
+    impl Default for AdmissionAllocator {
+        fn default() -> Self {
+            Self {
+                rejected_size: AtomicUsize::new(usize::MAX),
+                rejections: AtomicUsize::new(0),
+                live: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    unsafe impl MemoryAllocator for AdmissionAllocator {
+        fn allocate(&self, size: usize, alignment: usize) -> Option<std::ptr::NonNull<u8>> {
+            if size == self.rejected_size.load(AtomicOrdering::SeqCst) {
+                self.rejections.fetch_add(1, AtomicOrdering::SeqCst);
+                return None;
+            }
+            let ptr = std::ptr::NonNull::new(unsafe {
+                std::alloc::alloc(std::alloc::Layout::from_size_align(size, alignment).unwrap())
+            })?;
+            self.live.fetch_add(size, AtomicOrdering::SeqCst);
+            Some(ptr)
+        }
+        unsafe fn deallocate(&self, ptr: std::ptr::NonNull<u8>, size: usize, alignment: usize) {
+            self.live.fetch_sub(size, AtomicOrdering::SeqCst);
+            std::alloc::dealloc(
+                ptr.as_ptr(),
+                std::alloc::Layout::from_size_align(size, alignment).unwrap(),
+            );
+        }
+    }
+
+    fn admission_fixture() -> Vec<u8> {
+        let data = (0..256 * 8)
+            .map(|i| ((i * 31) % 127) as f32)
+            .collect::<Vec<_>>();
+        let mut index = DiskAnnIndex::new(
+            8,
+            MetricType::L2,
+            2,
+            DiskAnnBuildParams {
+                max_degree: 8,
+                build_search_list_size: 16,
+                ..DiskAnnBuildParams::default()
+            },
+        );
+        index.train(&data, 256).unwrap();
+        index.add(&data[..64 * 8], &(0..64).collect::<Vec<_>>());
+        let mut bytes = Vec::new();
+        write_diskann_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn permissive_host_cannot_overcommit_a_small_reader_with_a_transpose() {
+        const BUDGET: usize = 18_432;
+        let bytes = admission_fixture();
+        let query = std::array::from_fn::<_, 8, _>(|i| ((i * 31) % 127) as f32);
+        let mut reference = DiskAnnIndexReader::open(Cursor::new(bytes.clone())).unwrap();
+        reference.optimize_for_search().unwrap();
+        let expected = reference.search(&query, 1, 32).unwrap();
+        let allocator = Arc::new(AdmissionAllocator::default());
+        let mut reader = DiskAnnIndexReader::open_with_options(
+            Cursor::new(bytes),
+            VectorIndexReaderOptions::new(BUDGET),
+        )
+        .unwrap();
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        reader.optimize_for_search().unwrap();
+        assert!(!reader.resident_plan.cache_transpose);
+        for _ in 0..3 {
+            assert_eq!(reader.search(&query, 1, 32).unwrap(), expected);
+            let live = allocator.live.load(AtomicOrdering::SeqCst);
+            assert!(live <= BUDGET, "host still holds {live} bytes");
+        }
+        assert_eq!(allocator.rejections.load(AtomicOrdering::SeqCst), 0);
+        drop(reader);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn diskann_codebook_denial_leaves_warmup_retryable() {
+        let bytes = admission_fixture();
+        let query = [0.0; 8];
+        let mut plain = DiskAnnIndexReader::open(Cursor::new(bytes.clone())).unwrap();
+        plain.optimize_for_search().unwrap();
+        let expected = plain.search(&query, 1, 32).unwrap();
+        let mut reader = DiskAnnIndexReader::open(Cursor::new(bytes)).unwrap();
+        let allocator = Arc::new(AdmissionAllocator::default());
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        let bytes = 8 * 256 * size_of::<f32>();
+        allocator.rejected_size.store(bytes, AtomicOrdering::SeqCst);
+        assert_eq!(
+            reader.optimize_for_search().unwrap_err().kind(),
+            io::ErrorKind::OutOfMemory
+        );
+        assert!(reader.resident.is_none());
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+        allocator
+            .rejected_size
+            .store(usize::MAX, AtomicOrdering::SeqCst);
+        reader.optimize_for_search().unwrap();
+        let before = allocator.live.load(AtomicOrdering::SeqCst);
+        allocator.rejected_size.store(bytes, AtomicOrdering::SeqCst);
+        assert_eq!(reader.search(&query, 1, 32).unwrap(), expected);
+        assert!(allocator.rejections.load(AtomicOrdering::SeqCst) >= 2);
+        allocator
+            .rejected_size
+            .store(usize::MAX, AtomicOrdering::SeqCst);
+        assert_eq!(reader.search(&query, 1, 32).unwrap(), expected);
+        assert!(allocator.live.load(AtomicOrdering::SeqCst) >= before + bytes);
+        drop(reader);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_preload_denial_is_not_retried_by_query_clones() {
+        let bytes = admission_fixture();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = DiskAnnIndexReader::open_with_options(
+            RecordingReader {
+                inner: Cursor::new(bytes),
+                reads: reads.clone(),
+            },
+            VectorIndexReaderOptions::new(8 * 1024 * 1024),
+        )
+        .unwrap();
+        let allocator = Arc::new(AdmissionAllocator::default());
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        reader.ensure_resident().unwrap();
+        allocator.rejected_size.store(
+            reader.header.sections.adjacency.length as usize,
+            AtomicOrdering::SeqCst,
+        );
+        let before = reads.lock().unwrap().len();
+        reader.optimize_for_search().unwrap();
+        assert!(reader.hot_adjacency.is_empty());
+        assert_eq!(
+            reads.lock().unwrap().len(),
+            before,
+            "denied preload must not read data"
+        );
+        for _ in 0..3 {
+            let mut query = reader.try_clone_for_search().unwrap().unwrap();
+            query.optimize_for_search().unwrap();
+        }
+        assert_eq!(reads.lock().unwrap().len(), before);
+        assert_eq!(allocator.rejections.load(AtomicOrdering::SeqCst), 1);
+        drop(reader);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_preload_io_failure_releases_storage_and_allows_retry() {
+        struct FailingReader {
+            inner: Cursor<Vec<u8>>,
+            error: Option<io::ErrorKind>,
+        }
+        impl SeekRead for FailingReader {
+            fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+                if let Some(kind) = self.error {
+                    return Err(io::Error::from(kind));
+                }
+                self.inner.pread(ranges)
+            }
+        }
+        let bytes = admission_fixture();
+        for kind in [io::ErrorKind::UnexpectedEof, io::ErrorKind::OutOfMemory] {
+            let mut reader = DiskAnnIndexReader::open_with_options(
+                FailingReader {
+                    inner: Cursor::new(bytes.clone()),
+                    error: None,
+                },
+                VectorIndexReaderOptions::new(8 * 1024 * 1024),
+            )
+            .unwrap();
+            let allocator = Arc::new(AdmissionAllocator::default());
+            reader.set_memory_allocator(allocator.clone()).unwrap();
+            reader.ensure_resident().unwrap();
+            let live = allocator.live.load(AtomicOrdering::SeqCst);
+            reader.reader.inner_mut().error = Some(kind);
+            assert!(reader.optimize_for_search().is_err());
+            assert!(reader.hot_adjacency.is_empty());
+            assert!(!reader.adjacency_preload_checked);
+            assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), live);
+            let expected_capacity = (reader.options.max_resident_bytes
+                - reader.resident_plan.steady_bytes)
+                .min(reader.options.adjacency_cache_bytes + reader.options.raw_vector_cache_bytes);
+            assert_eq!(
+                reader.adjacency_cache().unwrap().total_capacity()
+                    + reader.raw_vector_cache().unwrap().total_capacity(),
+                expected_capacity
+            );
+            reader.reader.inner_mut().error = None;
+            reader.optimize_for_search().unwrap();
+            assert!(!reader.hot_adjacency.is_empty());
+            drop(reader);
+            assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn nested_sparse_filter_scans_while_row_id_order_is_loading() {
+        // Run the second query directly from pread to model a reentrant Rayon
+        // worker deterministically, without relying on scheduling or sleeps.
+        struct NestedInput {
+            bytes: Cursor<Vec<u8>>,
+            on_read: Option<Box<dyn FnOnce() + Send>>,
+        }
+        impl SeekRead for NestedInput {
+            fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+                if let Some(run) = self.on_read.take() {
+                    run();
+                }
+                self.bytes.pread(ranges)
+            }
+            fn try_clone_reader(&self) -> io::Result<Option<Self>> {
+                Ok(Some(Self {
+                    bytes: self.bytes.clone(),
+                    on_read: None,
+                }))
+            }
+        }
+
+        let mut reader = DiskAnnIndexReader::open(NestedInput {
+            bytes: Cursor::new(admission_fixture()),
+            on_read: None,
+        })
+        .unwrap();
+        let mut nested = reader.try_clone_for_search().unwrap().unwrap();
+        let state = reader.row_id_order.clone();
+        let mut mask = Vec::new();
+        roaring::RoaringTreemap::from_iter([3_u64])
+            .serialize_into(&mut mask)
+            .unwrap();
+        let nested_mask = mask.clone();
+        reader.reader.inner_mut().on_read = Some(Box::new(move || {
+            // Fail promptly if the loader holds the lock across the callback.
+            assert!(matches!(
+                *state.try_lock().unwrap(),
+                RowIdOrderState::Loading
+            ));
+            let (ids, _) = nested
+                .search_with_roaring_filter(&[0.0; 8], 1, 16, &nested_mask)
+                .unwrap();
+            assert_eq!(ids, [3]);
+        }));
+        let (ids, _) = reader
+            .search_with_roaring_filter(&[0.0; 8], 1, 16, &mask)
+            .unwrap();
+        assert_eq!(ids, [3]);
+        assert!(reader.reader.inner_mut().on_read.is_none());
+        assert!(matches!(
+            *reader.row_id_order.lock().unwrap(),
+            RowIdOrderState::Loaded(_)
+        ));
+    }
+
+    #[test]
+    fn row_id_order_failures_restore_cache_capacity() {
+        let bytes = admission_fixture();
+        let header = DiskAnnHeader::decode(&bytes[..DISKANN_HEADER_SIZE]).unwrap();
+        let steady = resident_plan(&header, usize::MAX).unwrap().steady_bytes;
+        let budget = resident_peak_bytes(&header)
+            .unwrap()
+            .max(row_id_order_peak_bytes(&header, steady, 0).unwrap())
+            + 4096;
+        let available = budget - steady;
+        for reject_allocation in [true, false] {
+            let mut reader = DiskAnnIndexReader::open_with_options(
+                Cursor::new(bytes.clone()),
+                VectorIndexReaderOptions::with_cache_budgets(
+                    DeploymentProfile::Auto,
+                    0,
+                    budget,
+                    budget,
+                    budget,
+                ),
+            )
+            .unwrap();
+            let allocator = Arc::new(AdmissionAllocator::default());
+            reader.set_memory_allocator(allocator.clone()).unwrap();
+            reader.ensure_resident().unwrap();
+            reader.resize_shared_cache_budgets(available).unwrap();
+            let live = allocator.live.load(AtomicOrdering::SeqCst);
+            if reject_allocation {
+                allocator.rejected_size.store(
+                    header.sections.row_id_order.length as usize,
+                    AtomicOrdering::SeqCst,
+                );
+                assert!(reader.ensure_row_id_order().unwrap().is_none());
+                assert!(reader.ensure_row_id_order().unwrap().is_none());
+                assert_eq!(allocator.rejections.load(AtomicOrdering::SeqCst), 1);
+            } else {
+                reader
+                    .reader
+                    .inner_mut()
+                    .get_mut()
+                    .truncate(header.sections.row_id_order.offset as usize);
+                assert!(reader.ensure_row_id_order().is_err());
+            }
+            assert_eq!(
+                reader.adjacency_cache().unwrap().total_capacity()
+                    + reader.raw_vector_cache().unwrap().total_capacity(),
+                available
+            );
+            assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), live);
+            if !reject_allocation {
+                *reader.reader.inner_mut() = Cursor::new(bytes.clone());
+                let order = reader.ensure_row_id_order().unwrap().unwrap();
+                let retained = std::mem::size_of_val(&*order);
+                assert_eq!(
+                    reader.adjacency_cache().unwrap().total_capacity()
+                        + reader.raw_vector_cache().unwrap().total_capacity(),
+                    available - retained
+                );
+            }
+            drop(reader);
+            assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+        }
+    }
+
+    #[test]
+    fn published_window_and_query_share_one_host_allocation() {
+        let allocator = Arc::new(AdmissionAllocator::default());
+        let cache = SharedWindowCache::with_allocator(4096, Some(allocator.clone()));
+        cache.lookup_or_reserve(0, 4096).unwrap();
+        let (_, _, query) = cache.publish(0, Arc::new(vec![5; 4096].into())).unwrap();
+        let SharedWindowCacheLookup::Hit(cached) = cache.lookup_or_reserve(0, 4096).unwrap().0
+        else {
+            panic!("expected an admitted window");
+        };
+        assert!(Arc::ptr_eq(&query, &cached));
+        assert!(query.is_host_allocated());
+        drop(cached);
+        drop(cache);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 4096);
+        drop(query);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_cache_skips_windows_that_cannot_fit() {
+        let allocator = Arc::new(AdmissionAllocator::default());
+        let cache = SharedWindowCache::with_allocator(4096, Some(allocator.clone()));
+        cache.lookup_or_reserve(0, 4096).unwrap();
+        cache.publish(0, Arc::new(vec![5; 4096].into())).unwrap();
+
+        assert!(matches!(
+            cache.lookup_or_reserve(4096, 4096).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        let (evictions, _, query) = cache
+            .publish_with_overhead(4096, Arc::new(vec![6; 4096].into()), 1)
+            .unwrap();
+        assert_eq!(evictions, 0);
+        assert!(!query.is_host_allocated());
+        assert_eq!(query[0], 6);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 4096);
+        assert!(matches!(
+            cache.lookup_or_reserve(0, 4096).unwrap().0,
+            SharedWindowCacheLookup::Hit(_)
+        ));
+        assert!(matches!(
+            cache.lookup_or_reserve(4096, 4096).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        cache.cancel(&[4096]).unwrap();
+        drop(cache);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_batch_workers_release_windows_evicted_from_the_shared_cache() {
+        let bytes = admission_fixture();
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = DiskAnnIndexReader::open(RecordingReader {
+            inner: Cursor::new(bytes),
+            reads: reads.clone(),
+        })
+        .unwrap();
+        let allocator = Arc::new(AdmissionAllocator::default());
+        reader.set_memory_allocator(allocator.clone()).unwrap();
+        reader.optimize_for_search().unwrap();
+        let graph_live = allocator.live.load(AtomicOrdering::SeqCst);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        let queries = [0.0; 16];
+        let expected = pool
+            .install(|| reader.search_batch(&queries, 1, 32))
+            .unwrap();
+        assert_eq!(reader.last_search_stats().parallel_session_queries, 2);
+        assert!(allocator.live.load(AtomicOrdering::SeqCst) > graph_live);
+        // A warm reader must still share admitted pages across its workers.
+        reads.lock().unwrap().clear();
+        assert_eq!(
+            pool.install(|| reader.search_batch(&queries, 1, 32))
+                .unwrap(),
+            expected
+        );
+        assert!(reads.lock().unwrap().is_empty());
+
+        let live = allocator.live.load(AtomicOrdering::SeqCst);
+        reader
+            .raw_vector_cache()
+            .unwrap()
+            .set_total_capacity(0)
+            .unwrap();
+        assert_eq!(
+            live - allocator.live.load(AtomicOrdering::SeqCst),
+            reader.header.sections.vectors.length as usize,
+            "idle workers must relinquish their references to the evicted page"
+        );
+        assert_eq!(
+            pool.install(|| reader.search_batch(&queries, 1, 32))
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            live - allocator.live.load(AtomicOrdering::SeqCst),
+            reader.header.sections.vectors.length as usize
+        );
+        drop(reader);
+        assert_eq!(allocator.live.load(AtomicOrdering::SeqCst), 0);
+    }
+
+    #[test]
+    fn host_cache_rejection_wakes_waiters_without_retaining_payload() {
+        struct Deny;
+        unsafe impl crate::memory::MemoryAllocator for Deny {
+            fn allocate(&self, _: usize, _: usize) -> Option<std::ptr::NonNull<u8>> {
+                None
+            }
+            unsafe fn deallocate(&self, _: std::ptr::NonNull<u8>, _: usize, _: usize) {
+                panic!("no allocation admitted");
+            }
+        }
+        let cache = SharedWindowCache::with_allocator(4096, Some(Arc::new(Deny)));
+        assert!(matches!(
+            cache.lookup_or_reserve(0, 4).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        cache.publish(0, Arc::new(vec![1u8; 4].into())).unwrap();
+        assert!(cache
+            .wait_for(0, 4, Instant::now() + SHARED_WINDOW_CACHE_WAIT_TIMEOUT)
+            .unwrap()
+            .0
+            .is_none());
+        assert!(matches!(
+            cache.lookup_or_reserve(0, 4).unwrap().0,
+            SharedWindowCacheLookup::Reserved
+        ));
+        cache.cancel(&[0]).unwrap();
+    }
+
     #[test]
     fn diskann_shared_adjacency_cache_reports_lock_acquisitions() {
         let cache = SharedWindowCache::new(4096);
@@ -3562,12 +4192,18 @@ mod tests {
             cache.lookup_or_reserve(0, 4).unwrap().0,
             SharedWindowCacheLookup::Reserved
         ));
-        assert_eq!(cache.publish(0, Arc::new(vec![0u8; 4])).unwrap().0, 0);
+        assert_eq!(
+            cache.publish(0, Arc::new(vec![0u8; 4].into())).unwrap().0,
+            0
+        );
         assert!(matches!(
             cache.lookup_or_reserve(4, 4).unwrap().0,
             SharedWindowCacheLookup::Reserved
         ));
-        assert_eq!(cache.publish(4, Arc::new(vec![1u8; 4])).unwrap().0, 0);
+        assert_eq!(
+            cache.publish(4, Arc::new(vec![1u8; 4].into())).unwrap().0,
+            0
+        );
         assert!(matches!(
             cache.lookup_or_reserve(0, 4).unwrap().0,
             SharedWindowCacheLookup::Hit(_)
@@ -3577,7 +4213,10 @@ mod tests {
             SharedWindowCacheLookup::Reserved
         ));
 
-        assert_eq!(cache.publish(8, Arc::new(vec![2u8; 4])).unwrap().0, 1);
+        assert_eq!(
+            cache.publish(8, Arc::new(vec![2u8; 4].into())).unwrap().0,
+            1
+        );
         assert!(matches!(
             cache.lookup_or_reserve(0, 4).unwrap().0,
             SharedWindowCacheLookup::Hit(_)
@@ -3596,7 +4235,7 @@ mod tests {
             cache.lookup_or_reserve(offset, 64).unwrap();
             assert_eq!(
                 cache
-                    .publish_with_overhead(offset, Arc::new(vec![0; 64]), 192)
+                    .publish_with_overhead(offset, Arc::new(vec![0; 64].into()), 192)
                     .unwrap()
                     .0,
                 0
@@ -3609,7 +4248,7 @@ mod tests {
         cache.lookup_or_reserve(128, 64).unwrap();
         assert_eq!(
             cache
-                .publish_with_overhead(128, Arc::new(vec![0; 64]), 192)
+                .publish_with_overhead(128, Arc::new(vec![0; 64].into()), 192)
                 .unwrap()
                 .0,
             1
@@ -3633,7 +4272,7 @@ mod tests {
         cache.lookup_or_reserve(128, 32).unwrap();
         assert_eq!(
             cache
-                .publish_with_overhead(128, Arc::new(vec![0; 32]), 192)
+                .publish_with_overhead(128, Arc::new(vec![0; 32].into()), 192)
                 .unwrap()
                 .0,
             0
@@ -3653,7 +4292,7 @@ mod tests {
         let mut payload = Vec::with_capacity(64);
         payload.resize(4, 0);
 
-        assert_eq!(cache.publish(0, Arc::new(payload)).unwrap().0, 1);
+        assert_eq!(cache.publish(0, Arc::new(payload.into())).unwrap().0, 1);
         assert!(matches!(
             cache.lookup_or_reserve(0, 4).unwrap().0,
             SharedWindowCacheLookup::Reserved
@@ -3698,14 +4337,14 @@ mod tests {
         });
         started_rx.recv().unwrap();
 
-        cache.publish(7, Arc::new(vec![3u8; 4])).unwrap();
+        cache.publish(7, Arc::new(vec![3u8; 4].into())).unwrap();
 
         // A waiter may time out before a heavily delayed publisher is scheduled.
         if let Some(payload) = waiter.join().unwrap() {
-            assert_eq!(&*payload, &[3u8; 4]);
+            assert_eq!(&**payload, &[3u8; 4]);
         }
         assert_eq!(
-            &**cache
+            &***cache
                 .wait_for(7, 4, Instant::now() + SHARED_WINDOW_CACHE_WAIT_TIMEOUT)
                 .unwrap()
                 .0
@@ -4938,7 +5577,7 @@ mod tests {
             ),
         )
         .unwrap();
-        reader.hot_adjacency = Arc::from(vec![0u8; 16 * 1024]);
+        reader.hot_adjacency = vec![0u8; 16 * 1024].into();
 
         assert!(reader.ensure_row_id_order().unwrap().is_none());
         let reads_after_first_attempt = reads.lock().unwrap().len();
@@ -4977,9 +5616,10 @@ mod tests {
         write_diskann_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
         let header = DiskAnnHeader::decode(&bytes[..DISKANN_HEADER_SIZE]).unwrap();
         let order_bytes = header.sections.row_id_order.length as usize;
+        let steady = resident_plan(&header, usize::MAX).unwrap().steady_bytes;
         let minimum_peak = resident_peak_bytes(&header)
             .unwrap()
-            .max(row_id_order_peak_bytes(&header, 0).unwrap());
+            .max(row_id_order_peak_bytes(&header, steady, 0).unwrap());
         let budget = minimum_peak + 4 * 1024;
         let mut reader = DiskAnnIndexReader::open_with_options(
             Cursor::new(bytes),
@@ -5008,7 +5648,7 @@ mod tests {
             .saturating_add(reader.raw_vector_cache().unwrap().total_capacity());
         assert_eq!(
             final_capacity,
-            (budget - resident_steady_bytes(&header).unwrap() - order_bytes).min(32 * 1024)
+            (budget - steady - order_bytes).min(32 * 1024)
         );
         let effective_plan = reader.vector_read_plan();
         assert_eq!(effective_plan.adjacency_preload_bytes, 0);
@@ -5018,7 +5658,7 @@ mod tests {
                 .saturating_add(effective_plan.raw_vector_cache_bytes),
             final_capacity
         );
-        assert!(resident_steady_bytes(&header).unwrap() + order_bytes + final_capacity <= budget);
+        assert!(steady + order_bytes + final_capacity <= budget);
     }
 
     #[test]
@@ -5540,8 +6180,9 @@ mod tests {
         )
         .unwrap();
         assert!(header.sections.adjacency.length > 128 * 1024);
-        let max_resident_bytes = resident_peak_bytes(&header).unwrap() + 64 * 1024;
-        let available_preload_bytes = max_resident_bytes - resident_steady_bytes(&header).unwrap();
+        let steady = resident_plan(&header, usize::MAX).unwrap().steady_bytes;
+        let max_resident_bytes = resident_peak_bytes(&header).unwrap().max(steady) + 64 * 1024;
+        let available_preload_bytes = max_resident_bytes - steady;
         let expected_preload_bytes = available_preload_bytes / (64 * 1024) * (64 * 1024);
         assert_eq!(expected_preload_bytes, 64 * 1024);
         let mut bytes = vec![0u8; header.file_len as usize];
@@ -5568,10 +6209,7 @@ mod tests {
             reader.vector_read_plan().graph_beam_width,
             initial_beam_width
         );
-        assert!(
-            resident_steady_bytes(&header).unwrap() + reader.hot_adjacency.len()
-                <= max_resident_bytes
-        );
+        assert!(steady + reader.hot_adjacency.len() <= max_resident_bytes);
     }
 
     #[test]
@@ -5643,7 +6281,7 @@ mod tests {
             reader.resident.as_ref().unwrap(),
             clone.resident.as_ref().unwrap()
         ));
-        assert!(Arc::ptr_eq(&reader.hot_adjacency, &clone.hot_adjacency));
+        assert_eq!(reader.hot_adjacency.as_ptr(), clone.hot_adjacency.as_ptr());
     }
 
     #[test]

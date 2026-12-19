@@ -583,7 +583,8 @@ impl<R: SeekRead> IVFRQIndexReader<R> {
         {
             *norm = fvec_norm_l2sqr(centroid);
         }
-        let rotation = RQRotation::try_new(self.d, self.rotation_seed, self.rotation_rounds)?;
+        let mut rotation = RQRotation::try_new(self.d, self.rotation_seed, self.rotation_rounds)?;
+        rotation.retain_permutations(&self.reader.allocator)?;
         self.quantizer_centroids = quantizer_centroids;
         self.quantizer_centroid_norms = quantizer_centroid_norms;
         self.list_offsets = list_offsets;

@@ -64,10 +64,20 @@ pub struct RQRotation {
     seed: u64,
     rounds: u32,
     sign_masks: Vec<Vec<u8>>,
-    permutations: Vec<Vec<usize>>,
+    permutations: Vec<crate::memory::SharedBuffer<usize>>,
 }
 
 impl RQRotation {
+    pub(crate) fn retain_permutations(
+        &mut self,
+        allocator: &Option<std::sync::Arc<dyn crate::memory::MemoryAllocator>>,
+    ) -> std::io::Result<()> {
+        for permutation in &mut self.permutations {
+            permutation.retain_with(allocator)?;
+        }
+        Ok(())
+    }
+
     pub fn new(d: usize, seed: u64, rounds: u32) -> Self {
         Self::try_new(d, seed, rounds).expect("RQ rotation allocation failed")
     }
@@ -109,7 +119,7 @@ impl RQRotation {
                 let j = rng.next_usize(i + 1);
                 permutation.swap(i, j);
             }
-            permutations.push(permutation);
+            permutations.push(permutation.into());
         }
 
         Ok(Self {

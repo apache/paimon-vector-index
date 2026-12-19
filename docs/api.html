@@ -128,6 +128,28 @@
           <p>A storage adapter may additionally advertise <code>preferred_window_bytes</code> and a maximum range count named <code>max_ranges_per_pread</code> in Rust or <code>max_ranges_per_read</code> in C/C++/Python. Zero means unspecified. DiskANN rounds the requested window to complete 4 KiB logical pages, bounds it to 1 MiB, limits each <code>pread</code> batch to the advertised range count, and keeps physical alignment concerns inside the storage adapter. Build-time <code>deployment-profile</code> remains separate because it can select the persisted compact or interleaved layout. See <a href="diskann.html#reader-parameters">DiskANN reader tuning</a>.</p>
         </section>
 
+        <section class="article-section" id="host-allocation">
+          <h2>Host allocation</h2>
+          <p>Install a <code>MemoryAllocator</code> with <code>VectorIndexReader::set_memory_allocator</code>
+            immediately after opening a reader, before preparing or searching it. The C and C++ entry
+            points are <code>paimon_vindex_reader_set_memory_allocator</code> and
+            <code>Reader::set_memory_allocator</code>. Installation is optional and can succeed only once.</p>
+          <p>The allocator supplies retained IVF-FLAT payloads, SQ codes, PQ codebooks and precomputed
+            tables, RQ permutations and DiskANN resident buffers. The DiskANN codebook is required.
+            DiskANN reserves space for the lazy PQ transpose before sizing the graph and page caches.
+            If it cannot fit in the reader budget, scoring uses one query-local chunk at a time.
+            If a host declines a budgeted transpose, scoring uses the same scratch path and a later query can retry.
+            Explicit IVF preload also uses the host allocator. A denied image leaves the reader on demand.
+            A denied cache entry is skipped.
+            A denied required buffer or explicit PQ table preparation returns an error. The low-level
+            PQ reader exposes either table through <code>precomputed_table()</code>. Metadata, IDs,
+            temporary decoding and query scratch can still use the default allocator.</p>
+          <p>Callbacks must be thread-safe, must not reenter the reader and must not throw across
+            the native interface. Return null to deny an allocation. Free receives the original
+            size and alignment. C callbacks retain and release their context, so the context remains
+            valid until all allocations have been released.</p>
+        </section>
+
         <section class="article-section" id="warmup">
           <h2>Search warm-up</h2>
           <p>Use <code>VectorIndexReader::preload()</code> in Rust, <code>paimon_vindex_reader_preload</code> in C or <code>Reader::preload()</code> in C++ to load every IVF posting list. The default is on-demand reading. Preloading does not select a different scoring kernel. The reader retains the encoded data and serves single, batch, filtered and range queries from memory. Decoding still uses per-query scratch space.</p>

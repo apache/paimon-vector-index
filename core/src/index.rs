@@ -1879,6 +1879,22 @@ impl<R: SeekRead> VectorIndexReader<R> {
         }
     }
 
+    /// Install a host allocator once, after open and before warm-up or search.
+    /// This covers retained reader buffers. Query scratch and public owned
+    /// vectors continue to use Rust allocation. No data is read by this call.
+    pub fn set_memory_allocator(
+        &mut self,
+        allocator: std::sync::Arc<dyn crate::memory::MemoryAllocator>,
+    ) -> io::Result<()> {
+        match self {
+            Self::IvfFlat(r) => r.reader.set_memory_allocator(allocator),
+            Self::IvfSq(r) => r.reader.set_memory_allocator(allocator),
+            Self::IvfPq(r) => r.reader.inner.set_memory_allocator(allocator),
+            Self::IvfRq(r) => r.reader.set_memory_allocator(allocator),
+            Self::DiskAnn(r) => r.set_memory_allocator(allocator),
+        }
+    }
+
     pub fn optimize_for_search(&mut self) -> io::Result<()> {
         match self {
             Self::IvfFlat(reader) => reader.ensure_loaded(),

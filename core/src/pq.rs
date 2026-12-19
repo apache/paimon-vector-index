@@ -50,12 +50,13 @@ pub struct ProductQuantizer {
     dsub: usize,
     ksub: usize,
     chunk_offsets: Vec<usize>,
-    centroids: Vec<f32>,
+    centroids: crate::memory::SharedBuffer<f32>,
     centroids_are_finite: bool,
     /// Pre-computed squared norms of each centroid: [M * ksub].
     /// Avoids recomputing per query for L2 distance table.
     centroid_norms_cache: Vec<f32>,
-    transposed_codebook_cache: OnceLock<Vec<f32>>,
+    cache_transpose: bool,
+    transposed_codebook_cache: OnceLock<crate::memory::SharedBuffer<f32>>,
 }
 
 impl ProductQuantizer {
@@ -176,9 +177,10 @@ impl ProductQuantizer {
             dsub,
             ksub,
             chunk_offsets,
-            centroids: Vec::new(),
+            centroids: Default::default(),
             centroids_are_finite: true,
             centroid_norms_cache: Vec::new(),
+            cache_transpose: true,
             transposed_codebook_cache: OnceLock::new(),
         }
     }
@@ -220,16 +222,25 @@ impl ProductQuantizer {
             .expect("PQ centroid norms allocation failed");
     }
 
-    pub(crate) fn try_set_centroids(
+    pub(crate) fn try_set_centroids(&mut self, centroids: Vec<f32>) -> std::io::Result<()> {
+        self.try_set_centroids_with_allocator(centroids, &None)
+    }
+
+    pub(crate) fn try_set_centroids_with_allocator(
         &mut self,
         centroids: Vec<f32>,
-    ) -> Result<(), std::collections::TryReserveError> {
+        allocator: &Option<std::sync::Arc<dyn crate::memory::MemoryAllocator>>,
+    ) -> std::io::Result<()> {
         assert_eq!(
             centroids.len(),
             self.d * self.ksub,
             "PQ centroids must hold d * ksub values"
         );
-        let norms = self.try_compute_centroid_norms(&centroids)?;
+        let norms = self
+            .try_compute_centroid_norms(&centroids)
+            .map_err(std::io::Error::other)?;
+        let mut centroids = crate::memory::SharedBuffer::from(centroids);
+        centroids.retain_with(allocator)?;
         self.centroids_are_finite = centroids.iter().all(|value| value.is_finite());
         self.centroids = centroids;
         self.centroid_norms_cache = norms;
@@ -249,6 +260,7 @@ impl ProductQuantizer {
             centroids: self.centroids.clone(),
             centroids_are_finite: self.centroids_are_finite,
             centroid_norms_cache: self.centroid_norms_cache.clone(),
+            cache_transpose: self.cache_transpose,
             transposed_codebook_cache: OnceLock::new(),
         }
     }
@@ -572,21 +584,62 @@ impl ProductQuantizer {
 
     /// Compact per-sub `[dsub][ksub]` blocks at `chunk_offsets[sub] * ksub`.
     /// Even irregular layouts need only as much space as the original codebook.
-    fn build_transposed_codebook(&self) -> Vec<f32> {
-        let m = self.m;
-        let ksub = self.ksub;
-        let mut transposed = vec![0.0f32; self.centroids.len()];
-        for sub in 0..m {
-            let dsub = self.chunk_dim(sub);
-            let c_base = self.centroid_chunk_base(sub);
-            let dst = &mut transposed[c_base..c_base + dsub * ksub];
-            for j in 0..ksub {
-                for k in 0..dsub {
-                    dst[k * ksub + j] = self.centroids[c_base + j * dsub + k];
-                }
+    fn transpose_chunk(&self, sub: usize, dst: &mut [f32]) {
+        let dim = self.chunk_dim(sub);
+        let base = self.centroid_chunk_base(sub);
+        for j in 0..self.ksub {
+            for k in 0..dim {
+                dst[k * self.ksub + j] = self.centroids[base + j * dim + k];
             }
         }
-        transposed
+    }
+
+    fn transpose_into(&self, dst: &mut [f32]) {
+        for sub in 0..self.m {
+            let base = self.centroid_chunk_base(sub);
+            self.transpose_chunk(sub, &mut dst[base..base + self.chunk_dim(sub) * self.ksub]);
+        }
+    }
+
+    fn build_transposed_codebook(&self) -> Vec<f32> {
+        let mut values = vec![0.0; self.centroids.len()];
+        self.transpose_into(&mut values);
+        values
+    }
+
+    pub(crate) fn set_transpose_caching(&mut self, enabled: bool) {
+        self.cache_transpose = enabled;
+        if !enabled {
+            self.transposed_codebook_cache.take();
+        }
+    }
+
+    fn transposed_codebook(&self) -> Option<&[f32]> {
+        if !self.cache_transpose {
+            return None;
+        }
+        let cache = &self.transposed_codebook_cache;
+        if let Some(values) = cache.get() {
+            return Some(values);
+        }
+        let allocator = self.centroids.allocator();
+        if allocator.is_none() {
+            return Some(cache.get_or_init(|| self.build_transposed_codebook().into()));
+        }
+        // Host callbacks must run outside the initialization lock. Only one
+        // admitted buffer survives concurrent first queries.
+        if let Ok(values) = crate::memory::SharedBuffer::try_init_with(
+            self.centroids.len(),
+            0.0,
+            &allocator,
+            |dst| {
+                self.transpose_into(dst);
+                Ok(())
+            },
+        ) {
+            let _ = cache.set(values);
+        }
+        cache.get().map(|v| &v[..])
     }
 
     /// Transposed-codebook encode for nbits=8. Rows are split into blocks
@@ -598,9 +651,14 @@ impl ProductQuantizer {
         let cs = self.code_size();
         debug_assert_eq!(cs, m);
 
-        let transposed = self
-            .transposed_codebook_cache
-            .get_or_init(|| self.build_transposed_codebook());
+        let temporary;
+        let transposed = match self.transposed_codebook() {
+            Some(values) => values,
+            None => {
+                temporary = self.build_transposed_codebook();
+                &temporary
+            }
+        };
         let kernels: Vec<ScoreArgminKernel> = (0..m)
             .map(|sub| score_argmin_kernel(self.chunk_dim(sub), ksub))
             .collect();
@@ -692,17 +750,25 @@ impl ProductQuantizer {
 
     /// Compute inner product table: ip_table[m * ksub + j] = <query_m, centroid_m_j>.
     pub fn compute_inner_product_table(&self, query: &[f32], table: &mut [f32]) {
-        let transposed = self
-            .transposed_codebook_cache
-            .get_or_init(|| self.build_transposed_codebook());
+        let transposed = self.transposed_codebook();
+        let mut scratch = Vec::new();
         for sub in 0..self.m {
             let range = self.chunk_range(sub);
             let chunk_dim = range.len();
             let t_base = sub * self.ksub;
             let c_base = self.centroid_chunk_base(sub);
+            let len = self.ksub * chunk_dim;
+            let chunk = if let Some(values) = transposed {
+                &values[c_base..c_base + len]
+            } else {
+                // Use the same scoring kernel on one query-local chunk.
+                scratch.resize(len, 0.0);
+                self.transpose_chunk(sub, &mut scratch);
+                &scratch
+            };
             transposed_inner_products(
                 &query[range],
-                &transposed[c_base..c_base + self.ksub * chunk_dim],
+                chunk,
                 self.ksub,
                 &mut table[t_base..t_base + self.ksub],
             );

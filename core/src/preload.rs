@@ -34,7 +34,7 @@ pub(crate) struct Preload {
 
 struct Image {
     start: u64,
-    bytes: Vec<u8>,
+    bytes: crate::memory::SharedBuffer<u8>,
 }
 
 #[derive(Default)]
@@ -81,29 +81,51 @@ impl Preload {
         input: &mut R,
         span: ListSpan,
         metadata: usize,
+        allocator: &Option<Arc<dyn crate::memory::MemoryAllocator>>,
     ) -> io::Result<bool> {
         if self.is_loaded() {
             return Ok(true);
         }
         let start = span.start.unwrap_or(0);
         let len = usize::try_from(span.end - start).map_err(|_| invalid_span())?;
-        let overhead = size_of::<Image>() + 2 * size_of::<usize>();
+        let overhead = size_of::<Image>()
+            + 2 * size_of::<usize>()
+            + crate::memory::SharedBuffer::<u8>::backing_overhead(allocator.is_some() && len != 0);
         let Some(available) = self.budget.saturating_sub(metadata).checked_sub(overhead) else {
             return Ok(false);
         };
         if len > available {
             return Ok(false);
         }
-        let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(len).is_err() || bytes.capacity() > available {
-            return Ok(false);
-        }
-        bytes.resize(len, 0);
-        let mut pos = start;
-        for chunk in bytes.chunks_mut(CHUNK_BYTES) {
-            input.pread(&mut [ReadRequest::new(pos, chunk)])?;
-            pos += chunk.len() as u64;
-        }
+        let mut read = |bytes: &mut [u8]| -> io::Result<()> {
+            let mut pos = start;
+            for chunk in bytes.chunks_mut(CHUNK_BYTES) {
+                input.pread(&mut [ReadRequest::new(pos, chunk)])?;
+                pos += chunk.len() as u64;
+            }
+            Ok(())
+        };
+        let bytes = if allocator.is_some() {
+            let mut admitted = false;
+            let image = crate::memory::SharedBuffer::try_init_with(len, 0, allocator, |bytes| {
+                admitted = true;
+                read(bytes)
+            });
+            // Only allocation refusal is optional. Propagate I/O failures,
+            // including OutOfMemory returned by an input callback.
+            if !admitted {
+                return Ok(false);
+            }
+            image?
+        } else {
+            let mut bytes = Vec::new();
+            if bytes.try_reserve_exact(len).is_err() || bytes.capacity() > available {
+                return Ok(false);
+            }
+            bytes.resize(len, 0);
+            read(&mut bytes)?;
+            bytes.into()
+        };
         // Publish only after all reads succeed. A failed attempt leaves the
         // original reader and its decoded-list cache usable for a retry.
         self.budget = available - bytes.capacity();
