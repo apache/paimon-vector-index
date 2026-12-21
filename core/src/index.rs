@@ -3144,6 +3144,10 @@ pub struct VectorIndexConcurrentSearcher<R: SeekRead> {
 }
 
 impl<R: SeekRead> VectorIndexConcurrentSearcher<R> {
+    pub fn metadata(&self) -> VectorIndexMetadata {
+        self.template.metadata()
+    }
+
     pub fn dimension(&self) -> usize {
         self.template.dimension()
     }
@@ -3163,6 +3167,25 @@ impl<R: SeekRead> VectorIndexConcurrentSearcher<R> {
         match filter {
             Some(bytes) => reader.search_with_roaring_filter(query, params, bytes),
             None => reader.search(query, params),
+        }
+    }
+
+    pub fn search_batch(
+        &self,
+        queries: &[f32],
+        query_count: usize,
+        params: VectorSearchParams,
+        filter: Option<&[u8]>,
+    ) -> io::Result<(Vec<i64>, Vec<f32>)> {
+        let mut reader = self
+            .template
+            .fork_for_search()?
+            .ok_or_else(|| io::Error::other("shared input no longer cloneable"))?;
+        match filter {
+            Some(bytes) => {
+                reader.search_batch_with_roaring_filter(queries, query_count, params, bytes)
+            }
+            None => reader.search_batch(queries, query_count, params),
         }
     }
 }

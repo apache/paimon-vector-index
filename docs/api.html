@@ -131,9 +131,9 @@
         <section class="article-section" id="host-allocation">
           <h2>Host allocation</h2>
           <p>Install a <code>MemoryAllocator</code> with <code>VectorIndexReader::set_memory_allocator</code>
-            immediately after opening a reader, before preparing it, searching it, or creating a concurrent searcher. The C and C++ entry
-            points are <code>paimon_vindex_reader_set_memory_allocator</code> and
-            <code>Reader::set_memory_allocator</code>. Installation is optional and can succeed only once.</p>
+            immediately after opening a reader, before preparing it, searching it, or creating a concurrent searcher. The C, C++, and Java entry
+            points are <code>paimon_vindex_reader_set_memory_allocator</code>,
+            <code>Reader::set_memory_allocator</code>, and <code>VectorIndexReader.setMemoryPool(VectorIndexMemoryPool)</code>. Installation is optional and can succeed only once.</p>
           <p>The allocator supplies retained IVF-FLAT payloads, SQ codes, PQ codebooks and precomputed
             tables, RQ permutations and DiskANN resident buffers. The DiskANN codebook is required.
             DiskANN reserves space for the lazy PQ transpose before sizing the graph and page caches.
@@ -152,7 +152,7 @@
 
         <section class="article-section" id="concurrent-search">
           <h2>Concurrent Top-K search</h2>
-          <p>Call <code>VectorIndexReader::concurrent_searcher()</code> in Rust or <code>Reader::concurrent_searcher()</code> in C++ while the reader is idle. Multiple threads can then call the same searcher at once. Each call uses its own positional input handle and scratch space. The reader and its searchers use the same index metadata and cache budget. A successful IVF <code>preload()</code> makes the posting lists available to existing searchers and resizes their decoded-list cache. IVF-PQ uses the reader's single-query scoring mode at searcher creation.</p>
+          <p>Call <code>VectorIndexReader::concurrent_searcher()</code> in Rust, <code>Reader::concurrent_searcher()</code> in C++, or <code>VectorIndexReader.concurrentSearcher()</code> in Java while the reader is idle. Multiple threads can then call the same searcher at once (including <code>search_batch</code> / <code>searchBatch</code> in Rust and Java). Each call uses its own positional input handle and scratch space. The reader and its searchers use the same index metadata and cache budget. A successful IVF <code>preload()</code> makes the posting lists available to existing searchers and resizes their decoded-list cache. IVF-PQ uses the reader's single-query scoring mode at searcher creation.</p>
           <p>The Rust input and the template it creates must both support <code>SeekRead::try_clone_reader</code>. Creation checks both and returns <code>None</code> if either cannot provide independent positional readers. Sharing across threads also requires <code>Sync</code>. The original reader remains usable for serial, batch and range queries.</p>
           <p>DiskANN shares its adjacency prefix and charges page-cache bookkeeping to the reader budget for concurrent use. Creating the first searcher fixes the graph traversal policy for this reader and its searchers. An unfiltered or broad graph query can populate the prefix while preserving the search beam. Call <code>optimize_for_search()</code> before creating the first searcher to select the fully resident policy when the graph fits. Sparse lookups read only the needed vector data.</p>
           <h3>Rust source migration for low-level IVF readers</h3>
@@ -176,7 +176,7 @@ if let Some(first) = m.list_sqs.first_mut() {
 
         <section class="article-section" id="warmup">
           <h2>Search warm-up</h2>
-          <p>Use <code>VectorIndexReader::preload()</code> in Rust, <code>paimon_vindex_reader_preload</code> in C or <code>Reader::preload()</code> in C++ to load every IVF posting list. The default is on-demand reading. Preloading does not select a different scoring kernel. The reader retains the encoded data and serves single, batch, filtered and range queries from memory. Decoding still uses per-query scratch space.</p>
+          <p>Use <code>VectorIndexReader::preload()</code> in Rust, <code>paimon_vindex_reader_preload</code> in C, <code>Reader::preload()</code> in C++, or <code>VectorIndexReader.preload()</code> in Java to load every IVF posting list. The default is on-demand reading. Preloading does not select a different scoring kernel. The reader retains the encoded data and serves single, batch, filtered and range queries from memory. Decoding still uses per-query scratch space.</p>
           <p>The reader checks the encoded span against <code>memory_budget_bytes</code> after reserving space for metadata and, for residual L2 IVF-PQ, the possible precomputed table. FLAT and SQ use any remaining budget for decoded lists. During the load, the new image can temporarily coexist with the previous cache. On success, repeated calls reuse the same image. A false result (zero in the C output) means the reader remains on demand. DiskANN keeps its separate warm-up policy and returns false. Input errors are reported and the call can be retried.</p>
           <p>After opening a Reader and before repeated searches, initialize resident state and optionally replay a small representative query set. DiskANN exposes a query warm-up method; IVF-SQ populates its partition cache through ordinary <code>search</code> or batch-search calls. Warm-up builds process-local caches without changing the file or search results.</p>
           <div class="table-wrap"><table><thead><tr><th>Language</th><th>Resident initialization</th><th>DiskANN query warm-up</th><th>DiskANN width calibration</th></tr></thead><tbody>
@@ -335,6 +335,23 @@ try (VectorIndexReader reader = new VectorIndexReader(vectorIndexInput)) {
     VectorSearchResult result = reader.search(
             query,
             VectorSearchParams.automatic(10));
+}</code></pre></div>
+          <div class="code-block"><span class="code-label">Java · shared memory pool and concurrent cacheable searcher</span><pre><code>try (VectorIndexMemoryPool pool = new VectorIndexMemoryPool(512L * 1024 * 1024)) {
+    VectorIndexConcurrentSearcher searcher;
+    try (VectorIndexReader reader =
+                 new VectorIndexReader(vectorIndexInput, 64L * 1024 * 1024, pool)) {
+        reader.optimizeForSearch();
+        reader.preload(); // optional IVF posting-list preload within budget
+        searcher = reader.concurrentSearcher();
+    }
+    try (VectorIndexConcurrentSearcher.Lease lease = searcher.tryAcquireLease()) {
+        if (lease != null) {
+            VectorSearchBatchResult batch =
+                    lease.searchBatch(queries, queryCount, VectorSearchParams.automatic(10));
+        }
+    } finally {
+        searcher.close();
+    }
 }</code></pre></div>
           <div class="code-block"><span class="code-label">Java · optional filtered-IVF tuning</span><pre><code>// Example only: select the factor using workload-specific
 // latency and Recall@K measurements.

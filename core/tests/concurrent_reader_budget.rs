@@ -168,6 +168,11 @@ fn diskann_graph_transpose_and_cached_windows() {
         drop(reader);
         assert_budget(baseline, budget);
         drop(search());
+        drop(
+            searcher
+                .search_batch(&data[..2 * D], 2, params, None)
+                .unwrap(),
+        );
         assert_budget(baseline, budget);
         drop(searcher);
         assert_eq!(LIVE.load(Ordering::Relaxed), baseline);

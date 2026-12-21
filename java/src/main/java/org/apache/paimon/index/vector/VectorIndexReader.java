@@ -30,6 +30,11 @@ public final class VectorIndexReader implements AutoCloseable {
     }
 
     public VectorIndexReader(VectorIndexInput input, long memoryBudgetBytes) {
+        this(input, memoryBudgetBytes, null);
+    }
+
+    public VectorIndexReader(
+            VectorIndexInput input, long memoryBudgetBytes, VectorIndexMemoryPool memoryPool) {
         if (input == null) {
             throw new NullPointerException("input");
         }
@@ -39,6 +44,14 @@ public final class VectorIndexReader implements AutoCloseable {
         this.nativePtr =
                 VectorIndexNative.openReaderWithOptions(
                         new CallbackTrackingInput(input, nativeCallbackContext), memoryBudgetBytes);
+        if (memoryPool != null) {
+            try {
+                setMemoryPool(memoryPool);
+            } catch (RuntimeException | Error e) {
+                close();
+                throw e;
+            }
+        }
     }
 
     private VectorIndexReader(long nativePtr) {
@@ -89,12 +102,95 @@ public final class VectorIndexReader implements AutoCloseable {
         }
     }
 
+    /**
+     * Installs a shared off-heap memory pool for retained reader buffers. Must be called once after
+     * opening and before preparing, searching, preloading, or creating a concurrent searcher.
+     */
+    public void setMemoryPool(VectorIndexMemoryPool memoryPool) {
+        if (memoryPool == null) {
+            throw new NullPointerException("memoryPool");
+        }
+        rejectCallbackReentry();
+        synchronized (nativeHandleLock) {
+            enterNativeHandle();
+            try {
+                long readerPtr = requireOpen();
+                long poolPtr = memoryPool.retainNativePointer();
+                try {
+                    VectorIndexNative.readerSetMemoryPool(readerPtr, poolPtr);
+                } finally {
+                    memoryPool.releaseLease();
+                }
+            } finally {
+                exitNativeHandle();
+            }
+        }
+    }
+
+    /**
+     * Live bytes currently retained by this reader and its concurrent searchers in the installed
+     * {@link VectorIndexMemoryPool}, or zero if no pool was installed.
+     */
+    public long allocatedBytes() {
+        rejectCallbackReentry();
+        synchronized (nativeHandleLock) {
+            enterNativeHandle();
+            try {
+                return VectorIndexNative.readerAllocatedBytes(requireOpen());
+            } finally {
+                exitNativeHandle();
+            }
+        }
+    }
+
     public void optimizeForSearch() {
         rejectCallbackReentry();
         synchronized (nativeHandleLock) {
             enterNativeHandle();
             try {
                 VectorIndexNative.optimizeForSearch(requireOpen());
+            } finally {
+                exitNativeHandle();
+            }
+        }
+    }
+
+    /**
+     * Attempts to load all IVF posting lists into memory within this reader's budget and installed
+     * memory pool. Returns {@code false} for DiskANN or when the posting-list image cannot fit, in
+     * which case the reader remains usable in on-demand streaming mode.
+     */
+    public boolean preload() {
+        rejectCallbackReentry();
+        synchronized (nativeHandleLock) {
+            enterNativeHandle();
+            try {
+                return VectorIndexNative.readerPreload(requireOpen());
+            } finally {
+                exitNativeHandle();
+            }
+        }
+    }
+
+    /**
+     * Creates a thread-safe {@link VectorIndexConcurrentSearcher} sharing this reader's resident
+     * metadata, preloaded image, and bounded caches. The returned searcher may outlive this reader.
+     */
+    public VectorIndexConcurrentSearcher concurrentSearcher() {
+        rejectCallbackReentry();
+        synchronized (nativeHandleLock) {
+            enterNativeHandle();
+            try {
+                long readerPtr = requireOpen();
+                if (metadata == null) {
+                    metadata = VectorIndexNative.metadata(readerPtr);
+                }
+                long searcherPtr = VectorIndexNative.createConcurrentSearcher(readerPtr);
+                if (searcherPtr == 0L) {
+                    return null;
+                }
+                return new VectorIndexConcurrentSearcher(
+                        searcherPtr, metadata, nativeCallbackContext);
             } finally {
                 exitNativeHandle();
             }
@@ -468,32 +564,6 @@ public final class VectorIndexReader implements AutoCloseable {
 
     private void exitNativeHandle() {
         nativeHandleOwner = null;
-    }
-
-    private static final class NativeCallbackContext {
-        private final ThreadLocal<Integer> depth = new ThreadLocal<Integer>();
-
-        private void enter() {
-            Integer currentDepth = depth.get();
-            depth.set(currentDepth == null ? 1 : currentDepth + 1);
-        }
-
-        private void exit() {
-            Integer currentDepth = depth.get();
-            if (currentDepth == null) {
-                throw new IllegalStateException("input callback scope is not active");
-            }
-            if (currentDepth == 1) {
-                depth.remove();
-            } else {
-                depth.set(currentDepth - 1);
-            }
-        }
-
-        private boolean isActiveOnCurrentThread() {
-            Integer currentDepth = depth.get();
-            return currentDepth != null && currentDepth > 0;
-        }
     }
 
     private static final class CallbackTrackingInput implements VectorIndexInput {

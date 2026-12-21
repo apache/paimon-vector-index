@@ -63,6 +63,8 @@ final class VectorIndexNative {
 
     static native long deserializeRouter(byte[] payload);
 
+    static native int routerDimension(long ptr);
+
     static native int routerNlist(long ptr);
 
     static native long routerFromTraining(long ptr);
@@ -115,6 +117,42 @@ final class VectorIndexNative {
             byte[] roaringFilter);
 
     static native void freeReader(long ptr);
+
+    static native long createMemoryPool(long maxBytes);
+
+    static native long memoryPoolAllocatedBytes(long ptr);
+
+    static native void freeMemoryPool(long ptr);
+
+    static native void readerSetMemoryPool(long readerPtr, long poolPtr);
+
+    static native long readerAllocatedBytes(long readerPtr);
+
+    static native boolean readerPreload(long readerPtr);
+
+    static native long createConcurrentSearcher(long readerPtr);
+
+    static native VectorIndexMetadata concurrentSearcherMetadata(long ptr);
+
+    static native long concurrentSearcherAllocatedBytes(long ptr);
+
+    static native VectorSearchResult concurrentSearcherSearch(
+            long ptr, float[] query, VectorSearchParams params);
+
+    static native VectorSearchResult concurrentSearcherSearchWithRoaringFilter(
+            long ptr, float[] query, VectorSearchParams params, byte[] roaringFilter);
+
+    static native VectorSearchBatchResult concurrentSearcherSearchBatch(
+            long ptr, float[] queries, int queryCount, VectorSearchParams params);
+
+    static native VectorSearchBatchResult concurrentSearcherSearchBatchWithRoaringFilter(
+            long ptr,
+            float[] queries,
+            int queryCount,
+            VectorSearchParams params,
+            byte[] roaringFilter);
+
+    static native void freeConcurrentSearcher(long ptr);
 
     static native VectorDistanceBand distanceBandFromEndpoints(
             String metric, Double lower, int lowerOperator, Double upper, int upperOperator);

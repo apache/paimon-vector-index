@@ -122,27 +122,91 @@ fn shared_all_algorithms_metrics_filters_and_reader_lifetime() {
                 .search_with_roaring_filter(&query, params, &filter)
                 .unwrap();
             let searcher = reader.concurrent_searcher().unwrap().expect(kind);
+            let searcher_meta = searcher.metadata();
+            let reader_meta = reader.metadata();
+            assert_eq!(searcher_meta.index_type, reader_meta.index_type);
+            assert_eq!(searcher_meta.dimension, reader_meta.dimension);
+            assert_eq!(searcher_meta.nlist, reader_meta.nlist);
+            assert_eq!(searcher_meta.metric, reader_meta.metric);
+            assert_eq!(searcher_meta.total_vectors, reader_meta.total_vectors);
             assert_scores_equal(&searcher.search(&query, params, None).unwrap(), &expected);
             assert_scores_equal(
                 &searcher.search(&query, params, Some(&filter)).unwrap(),
                 &filtered,
             );
+            let mut batch_queries = Vec::with_capacity(query.len() * 3);
+            batch_queries.extend_from_slice(&query);
+            for value in &query {
+                batch_queries.push(value * 0.5 + 0.1);
+            }
+            for value in &query {
+                batch_queries.push(-value * 0.25 + 0.2);
+            }
+            let expected_batch = reference.search_batch(&batch_queries, 3, params).unwrap();
+            let filtered_batch = reference
+                .search_batch_with_roaring_filter(&batch_queries, 3, params, &filter)
+                .unwrap();
+            assert_scores_equal(
+                &searcher
+                    .search_batch(&batch_queries, 3, params, None)
+                    .unwrap(),
+                &expected_batch,
+            );
+            assert_scores_equal(
+                &searcher
+                    .search_batch(&batch_queries, 3, params, Some(&filter))
+                    .unwrap(),
+                &filtered_batch,
+            );
+            assert!(searcher.search_batch(&[], 0, params, None).is_err());
             drop(reader);
             std::thread::scope(|scope| {
                 for worker in 0..4 {
-                    let (searcher, query, expected, filter, filtered) =
-                        (&searcher, &query, &expected, &filter, &filtered);
+                    let (
+                        searcher,
+                        query,
+                        expected,
+                        batch_queries,
+                        expected_batch,
+                        filter,
+                        filtered,
+                        filtered_batch,
+                    ) = (
+                        &searcher,
+                        &query,
+                        &expected,
+                        &batch_queries,
+                        &expected_batch,
+                        &filter,
+                        &filtered,
+                        &filtered_batch,
+                    );
                     scope.spawn(move || {
-                        for _ in 0..5 {
-                            let (mask, result) = if worker % 2 == 0 {
-                                (None, expected)
+                        for iter in 0..5 {
+                            let mask = if worker % 2 == 0 {
+                                None
                             } else {
-                                (Some(filter.as_slice()), filtered)
+                                Some(filter.as_slice())
                             };
-                            assert_scores_equal(
-                                &searcher.search(query, params, mask).unwrap(),
-                                result,
-                            );
+                            if iter % 2 == 0 {
+                                let target = if mask.is_none() { expected } else { filtered };
+                                assert_scores_equal(
+                                    &searcher.search(query, params, mask).unwrap(),
+                                    target,
+                                );
+                            } else {
+                                let target = if mask.is_none() {
+                                    expected_batch
+                                } else {
+                                    filtered_batch
+                                };
+                                assert_scores_equal(
+                                    &searcher
+                                        .search_batch(batch_queries, 3, params, mask)
+                                        .unwrap(),
+                                    target,
+                                );
+                            }
                         }
                     });
                 }
@@ -175,6 +239,14 @@ fn shared_ivf_small_budget_streams_and_validates_parameters() {
             .search(&query, VectorSearchParams::with_l_search(5, 32), None)
             .is_err());
         assert!(searcher.search(&query, params, Some(&[1, 2, 3])).is_err());
+        assert!(searcher.search_batch(&query[..2], 1, params, None).is_err());
+        assert!(searcher.search_batch(&query, 2, params, None).is_err());
+        assert!(searcher
+            .search_batch(&query, 1, VectorSearchParams::with_l_search(5, 32), None)
+            .is_err());
+        assert!(searcher
+            .search_batch(&query, 1, params, Some(&[1, 2, 3]))
+            .is_err());
     }
 }
 

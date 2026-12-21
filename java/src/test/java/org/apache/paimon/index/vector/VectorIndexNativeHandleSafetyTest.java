@@ -21,7 +21,10 @@ import java.io.ByteArrayOutputStream;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class VectorIndexNativeHandleSafetyTest {
 
@@ -31,6 +34,7 @@ public class VectorIndexNativeHandleSafetyTest {
         testWriterRejectsReentrantCloseDuringNativeCall();
         testReaderRejectsReentrantCloseDuringNativeCall();
         testReaderRejectsWorkerCallbackReentryDuringBatchSearch();
+        testConcurrentSearcherRejectsCallbackReentryAndDefersClose();
     }
 
     private static void testWriterRejectsReentrantCloseDuringNativeCall() {
@@ -80,6 +84,117 @@ public class VectorIndexNativeHandleSafetyTest {
             assertTrue(input.workerReentryRejected());
         } finally {
             reader.close();
+        }
+    }
+
+    private static void testConcurrentSearcherRejectsCallbackReentryAndDefersClose() {
+        byte[] diskAnnBytes = buildDiskAnnIndexBytes();
+
+        // 1. Reject same-thread and worker-thread callback reentry into ConcurrentSearcher.
+        SearcherReentrantInput reentrantInput = new SearcherReentrantInput(diskAnnBytes);
+        try (VectorIndexReader reader = new VectorIndexReader(reentrantInput, 83446L);
+                VectorIndexConcurrentSearcher searcher = reader.concurrentSearcher()) {
+            reentrantInput.setSearcher(searcher);
+            float[] queries = new float[64 * 16];
+            Random random = new Random(13L);
+            for (int offset = 0; offset < queries.length; offset++) {
+                queries[offset] = (float) random.nextGaussian();
+            }
+            VectorSearchBatchResult result =
+                    searcher.searchBatch(queries, 64, VectorSearchParams.diskAnn(1, 100));
+            assertEquals(64, result.ids().length);
+            assertTrue(reentrantInput.closeReentryRejected());
+            assertTrue(reentrantInput.searchReentryRejected());
+        }
+
+        // 2. Concurrent close() from another thread while pread() is in flight must succeed
+        // immediately without blocking, keep native allocations alive until the active lease
+        // finishes, and release all native pool bytes once the query returns.
+        final CountDownLatch enteredPread = new CountDownLatch(1);
+        final CountDownLatch releasePread = new CountDownLatch(1);
+        final AtomicBoolean blockReads = new AtomicBoolean(false);
+        VectorIndexInput latchingInput =
+                new VectorIndexInput() {
+                    @Override
+                    public void pread(long[] positions, byte[][] buffers) {
+                        if (blockReads.compareAndSet(true, false)) {
+                            enteredPread.countDown();
+                            try {
+                                if (!releasePread.await(10L, TimeUnit.SECONDS)) {
+                                    throw new RuntimeException("timed out waiting for close()");
+                                }
+                            } catch (InterruptedException e) {
+                                Thread.currentThread().interrupt();
+                                throw new RuntimeException(e);
+                            }
+                        }
+                        for (int i = 0; i < positions.length; i++) {
+                            System.arraycopy(
+                                    diskAnnBytes,
+                                    (int) positions[i],
+                                    buffers[i],
+                                    0,
+                                    buffers[i].length);
+                        }
+                    }
+                };
+
+        final VectorIndexMemoryPool pool = new VectorIndexMemoryPool(16L * 1024 * 1024);
+        try {
+            final VectorIndexConcurrentSearcher searcher;
+            try (VectorIndexReader reader = new VectorIndexReader(latchingInput, 65536L, pool)) {
+                searcher = reader.concurrentSearcher();
+            }
+            assertTrue(pool.allocatedBytes() > 0L);
+
+            blockReads.set(true);
+            final AtomicReference<Throwable> workerFailure = new AtomicReference<Throwable>();
+            final AtomicReference<VectorSearchResult> workerResult =
+                    new AtomicReference<VectorSearchResult>();
+            Thread queryThread =
+                    new Thread(
+                            new Runnable() {
+                                @Override
+                                public void run() {
+                                    try {
+                                        float[] q = new float[16];
+                                        workerResult.set(
+                                                searcher.search(
+                                                        q, VectorSearchParams.diskAnn(2, 64)));
+                                    } catch (Throwable t) {
+                                        workerFailure.set(t);
+                                    }
+                                }
+                            });
+            queryThread.start();
+            try {
+                assertTrue(enteredPread.await(10L, TimeUnit.SECONDS));
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+
+            // Close while queryThread is suspended inside native search -> Java pread callback.
+            searcher.close();
+            assertTrue(searcher.isClosed());
+            assertTrue(searcher.tryAcquireLease() == null);
+            assertTrue(pool.allocatedBytes() > 0L);
+
+            releasePread.countDown();
+            try {
+                queryThread.join(10000L);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new RuntimeException(e);
+            }
+            if (workerFailure.get() != null) {
+                throw new AssertionError("in-flight query failed during concurrent close",
+                        workerFailure.get());
+            }
+            assertEquals(2, workerResult.get().ids().length);
+            assertEquals(0L, pool.allocatedBytes());
+        } finally {
+            pool.close();
         }
     }
 
@@ -315,6 +430,54 @@ public class VectorIndexNativeHandleSafetyTest {
 
         boolean workerReentryRejected() {
             return reentryRejected.get();
+        }
+    }
+
+    public static final class SearcherReentrantInput implements VectorIndexInput {
+        private final byte[] data;
+        private final AtomicBoolean attempted = new AtomicBoolean();
+        private final AtomicBoolean closeRejected = new AtomicBoolean();
+        private final AtomicBoolean searchRejected = new AtomicBoolean();
+        private volatile VectorIndexConcurrentSearcher searcher;
+
+        SearcherReentrantInput(byte[] data) {
+            this.data = data.clone();
+        }
+
+        void setSearcher(VectorIndexConcurrentSearcher searcher) {
+            this.searcher = searcher;
+        }
+
+        @Override
+        public void pread(long[] positions, byte[][] buffers) {
+            VectorIndexConcurrentSearcher current = searcher;
+            if (current != null && attempted.compareAndSet(false, true)) {
+                try {
+                    current.close();
+                } catch (IllegalStateException expected) {
+                    closeRejected.set(
+                            expected.getMessage() != null
+                                    && expected.getMessage().contains("input callback"));
+                }
+                try {
+                    current.search(new float[16], VectorSearchParams.diskAnn(1, 16));
+                } catch (IllegalStateException expected) {
+                    searchRejected.set(
+                            expected.getMessage() != null
+                                    && expected.getMessage().contains("input callback"));
+                }
+            }
+            for (int i = 0; i < positions.length; i++) {
+                System.arraycopy(data, (int) positions[i], buffers[i], 0, buffers[i].length);
+            }
+        }
+
+        boolean closeReentryRejected() {
+            return closeRejected.get();
+        }
+
+        boolean searchReentryRejected() {
+            return searchRejected.get();
         }
     }
 }

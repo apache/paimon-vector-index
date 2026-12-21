@@ -78,6 +78,20 @@ pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_des
 }
 
 #[no_mangle]
+pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_routerDimension(
+    env: JNIEnv,
+    _class: JClass,
+    ptr: jlong,
+) -> jint {
+    jni_call(env, |env| {
+        match router(ptr).map(CentroidRouter::dimension) {
+            Ok(dimension) => dimension as jint,
+            Err(e) => throw_and_return(env, &e),
+        }
+    })
+}
+
+#[no_mangle]
 pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_routerNlist(
     env: JNIEnv,
     _class: JClass,

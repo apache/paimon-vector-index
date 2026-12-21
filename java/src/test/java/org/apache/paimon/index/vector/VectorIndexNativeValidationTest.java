@@ -44,6 +44,7 @@ public class VectorIndexNativeValidationTest {
         testSupportedIndexRoundtrips();
         testDiskAnnInnerProductAndCosine();
         VectorIndexRangeSearchTest.testNative();
+        VectorIndexConcurrentSearcherTest.run();
     }
 
     private static void testReaderCapabilityFailuresArePropagatedBeforeOpen() {

@@ -34,6 +34,9 @@ public class VectorIndexJavaApiTest {
         testIvfPqBatchTableReuseMode();
         testReaderRejectsNegativeAdjacencyCacheBudget();
         testClosedReaderRejectsOperations();
+        testClosedMemoryPoolRejectsOperations();
+        testClosedConcurrentSearcherRejectsOperations();
+        testClosedCentroidRouterRejectsOperations();
         testClosedTrainerRejectsOperations();
         testClosedTrainingRejectsOperations();
         testClosedWriterRejectsOperations();
@@ -280,6 +283,195 @@ public class VectorIndexJavaApiTest {
                 reader.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1));
             }
         });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                reader.preload();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                reader.allocatedBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                reader.concurrentSearcher();
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                reader.setMemoryPool(null);
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                reader.setMemoryPool(VectorIndexMemoryPool.fromNativePointerForTesting(0L, 1024L));
+            }
+        });
+    }
+
+    private static void testClosedMemoryPoolRejectsOperations() {
+        assertThrows(IllegalArgumentException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                new VectorIndexMemoryPool(-1L);
+            }
+        });
+
+        final VectorIndexMemoryPool pool =
+                VectorIndexMemoryPool.fromNativePointerForTesting(0L, 1024L);
+        pool.close();
+        pool.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(pool.isClosed()));
+
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                pool.maxBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                pool.allocatedBytes();
+            }
+        });
+    }
+
+    private static void testClosedConcurrentSearcherRejectsOperations() {
+        final VectorIndexConcurrentSearcher searcher =
+                VectorIndexConcurrentSearcher.fromNativePointerForTesting(0L);
+        searcher.close();
+        searcher.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(searcher.isClosed()));
+        if (searcher.tryAcquireLease() != null) {
+            throw new AssertionError("expected null lease after close");
+        }
+
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.search(null, new VectorSearchParams(1, 1));
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.search(new float[] {0.0f}, null);
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.search(new float[] {0.0f}, new VectorSearchParams(1, 1), null);
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.searchBatch(null, 1, new VectorSearchParams(1, 1));
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1), null);
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.metadata();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.allocatedBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.search(new float[] {0.0f}, new VectorSearchParams(1, 1));
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                searcher.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1));
+            }
+        });
+    }
+
+    private static void testClosedCentroidRouterRejectsOperations() {
+        final CentroidRouter router = CentroidRouter.fromNativePointerForTesting(0L);
+        router.close();
+        router.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(router.isClosed()));
+        if (router.tryAcquireLease() != null) {
+            throw new AssertionError("expected null router lease after close");
+        }
+
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.assignCentroid(null);
+            }
+        });
+        assertThrows(NullPointerException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.findNearestCentroids(null, 1);
+            }
+        });
+        assertThrows(IllegalArgumentException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.findNearestCentroids(new float[] {0.0f}, 0);
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.dimension();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.nlist();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.retainedBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.serialize();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.assignCentroid(new float[] {0.0f});
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                router.findNearestCentroids(new float[] {0.0f}, 1);
+            }
+        });
     }
 
     private static void testClosedWriterRejectsOperations() {
@@ -357,7 +549,15 @@ public class VectorIndexJavaApiTest {
         closedWriter.close();
 
         if (System.currentTimeMillis() < 0) {
-            VectorIndexReader reader = new VectorIndexReader(new EmptyVectorIndexInput());
+            VectorIndexMemoryPool pool = new VectorIndexMemoryPool(64L * 1024 * 1024);
+            pool.maxBytes();
+            pool.allocatedBytes();
+            VectorIndexReader reader =
+                    new VectorIndexReader(
+                            new EmptyVectorIndexInput(), 4L * 1024 * 1024 * 1024, pool);
+            reader.setMemoryPool(pool);
+            reader.allocatedBytes();
+            reader.preload();
             VectorIndexReader coalescedReader =
                     new VectorIndexReader(
                             new EmptyVectorIndexInput(),
@@ -372,6 +572,22 @@ public class VectorIndexJavaApiTest {
             reader.readPlan();
             VectorSearchParams params = new VectorSearchParams(10, 4);
             VectorSearchParams diskAnnParams = params.withLSearch(100);
+            VectorIndexConcurrentSearcher searcher = reader.concurrentSearcher();
+            searcher.metadata();
+            searcher.allocatedBytes();
+            searcher.search(new float[] {0.0f, 1.0f}, params);
+            searcher.search(new float[] {0.0f, 1.0f}, params, new byte[] {1, 2});
+            searcher.searchBatch(new float[] {0.0f, 1.0f, 2.0f, 3.0f}, 2, params);
+            searcher.searchBatch(
+                    new float[] {0.0f, 1.0f, 2.0f, 3.0f}, 2, params, new byte[] {1, 2});
+            try (VectorIndexConcurrentSearcher.Lease lease = searcher.tryAcquireLease()) {
+                if (lease != null) {
+                    lease.search(new float[] {0.0f, 1.0f}, params);
+                    lease.searchBatch(new float[] {0.0f, 1.0f, 2.0f, 3.0f}, 2, params);
+                }
+            }
+            searcher.close();
+            pool.close();
             reader.search(new float[] {0.0f, 1.0f}, params);
             reader.search(new float[] {0.0f, 1.0f}, diskAnnParams);
             reader.search(new float[] {0.0f, 1.0f}, params, new byte[] {1, 2});

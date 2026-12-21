@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod concurrent;
 mod log_bridge;
 mod range;
 mod router;
@@ -31,6 +32,8 @@ use paimon_vindex_core::index::{
 use std::any::Any;
 use std::collections::HashMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::AtomicUsize;
+use std::sync::Arc;
 use stream::{read_capabilities, JniOutputStream, JniSeekableStream};
 
 fn throw_and_return<T: Default>(env: &mut JNIEnv, msg: &str) -> T {
@@ -139,12 +142,30 @@ fn deref_writer(ptr: jlong) -> Option<&'static mut JniVectorIndexWriter> {
     }
 }
 
-fn deref_reader(ptr: jlong) -> Option<&'static mut VectorIndexReader<JniSeekableStream>> {
+pub(crate) struct JniVectorIndexReader {
+    pub(crate) reader: VectorIndexReader<JniSeekableStream>,
+    pub(crate) retained_bytes: Arc<AtomicUsize>,
+}
+
+impl JniVectorIndexReader {
+    fn new(reader: VectorIndexReader<JniSeekableStream>) -> Self {
+        Self {
+            reader,
+            retained_bytes: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+fn deref_reader_handle(ptr: jlong) -> Option<&'static mut JniVectorIndexReader> {
     if ptr == 0 {
         None
     } else {
-        Some(unsafe { &mut *(ptr as *mut VectorIndexReader<JniSeekableStream>) })
+        Some(unsafe { &mut *(ptr as *mut JniVectorIndexReader) })
     }
+}
+
+fn deref_reader(ptr: jlong) -> Option<&'static mut VectorIndexReader<JniSeekableStream>> {
+    deref_reader_handle(ptr).map(|handle| &mut handle.reader)
 }
 
 fn read_build_options(
@@ -799,7 +820,7 @@ pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_ope
             Ok(reader) => reader,
             Err(e) => return throw_and_return(env, &format!("open reader: {}", e)),
         };
-        Box::into_raw(Box::new(reader)) as jlong
+        Box::into_raw(Box::new(JniVectorIndexReader::new(reader))) as jlong
     })
 }
 
@@ -844,7 +865,7 @@ pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_ope
             Ok(reader) => reader,
             Err(e) => return throw_and_return(env, &format!("open reader: {}", e)),
         };
-        Box::into_raw(Box::new(reader)) as jlong
+        Box::into_raw(Box::new(JniVectorIndexReader::new(reader))) as jlong
     })
 }
 
@@ -1141,9 +1162,7 @@ pub extern "system" fn Java_org_apache_paimon_index_vector_VectorIndexNative_fre
     jni_call_void(env, |_env| {
         if ptr != 0 {
             unsafe {
-                drop(Box::from_raw(
-                    ptr as *mut VectorIndexReader<JniSeekableStream>,
-                ));
+                drop(Box::from_raw(ptr as *mut JniVectorIndexReader));
             }
         }
     })
