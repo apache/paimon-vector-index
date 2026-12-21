@@ -17,7 +17,6 @@
 
 package org.apache.paimon.index.vector;
 
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongConsumer;
 
 /**
@@ -46,21 +45,38 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
             long nativePtr,
             VectorIndexMetadata metadata,
             NativeCallbackContext nativeCallbackContext) {
-        this.state = new NativeLeaseState(nativePtr, RELEASER);
+        this(nativePtr, metadata, nativeCallbackContext, RELEASER);
+    }
+
+    VectorIndexConcurrentSearcher(
+            long nativePtr,
+            VectorIndexMetadata metadata,
+            NativeCallbackContext nativeCallbackContext,
+            LongConsumer releaser) {
+        this.state = new NativeLeaseState(nativePtr, releaser);
         this.metadata = metadata;
         this.nativeCallbackContext = nativeCallbackContext;
     }
 
     static VectorIndexConcurrentSearcher fromNativePointerForTesting(long nativePtr) {
-        return new VectorIndexConcurrentSearcher(nativePtr, null, new NativeCallbackContext());
+        return new VectorIndexConcurrentSearcher(
+                nativePtr, null, new NativeCallbackContext(), RELEASER);
+    }
+
+    static VectorIndexConcurrentSearcher fromNativePointerForTesting(
+            long nativePtr,
+            NativeCallbackContext nativeCallbackContext,
+            LongConsumer releaser) {
+        return new VectorIndexConcurrentSearcher(
+                nativePtr, null, nativeCallbackContext, releaser);
     }
 
     public VectorIndexMetadata metadata() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.metadata();
+            return ensureMetadata(ptr);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -81,11 +97,11 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
      * VectorIndexMemoryPool}, or zero if no pool was installed on the originating reader.
      */
     public long allocatedBytes() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.allocatedBytes();
+            return VectorIndexNative.concurrentSearcherAllocatedBytes(ptr);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -109,11 +125,11 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
     public VectorSearchResult search(float[] query, VectorSearchParams params) {
         validateQuery(query);
         validateParams(params);
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.searchValidated(query, params);
+            return VectorIndexNative.concurrentSearcherSearch(ptr, query, params);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -122,11 +138,12 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
         validateQuery(query);
         validateParams(params);
         validateFilter(roaringFilter);
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.searchValidated(query, params, roaringFilter);
+            return VectorIndexNative.concurrentSearcherSearchWithRoaringFilter(
+                    ptr, query, params, roaringFilter);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -134,11 +151,12 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
             float[] queries, int queryCount, VectorSearchParams params) {
         validateQueries(queries);
         validateParams(params);
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.searchBatchValidated(queries, queryCount, params);
+            return VectorIndexNative.concurrentSearcherSearchBatch(
+                    ptr, queries, queryCount, params);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -147,11 +165,12 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
         validateQueries(queries);
         validateParams(params);
         validateFilter(roaringFilter);
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.searchBatchValidated(queries, queryCount, params, roaringFilter);
+            return VectorIndexNative.concurrentSearcherSearchBatchWithRoaringFilter(
+                    ptr, queries, queryCount, params, roaringFilter);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -161,12 +180,12 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
         state.close();
     }
 
-    private Lease acquireLease() {
-        Lease lease = tryAcquireLease();
-        if (lease == null) {
+    private long retainOpen() {
+        rejectCallbackReentry();
+        if (!state.tryRetain()) {
             throw new IllegalStateException("VectorIndexConcurrentSearcher is closed");
         }
-        return lease;
+        return state.nativePtr();
     }
 
     private VectorIndexMetadata ensureMetadata(long ptr) {
@@ -211,19 +230,37 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
 
     /**
      * Pinned reference to an open {@link VectorIndexConcurrentSearcher} that keeps the native
-     * handle alive across concurrent cache eviction until {@link #close()} is invoked.
+     * handle alive across concurrent cache eviction until {@link #close()} and all in-flight calls
+     * on this lease have completed.
      */
     public static final class Lease implements AutoCloseable {
         private final VectorIndexConcurrentSearcher owner;
-        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final NativeLeaseState leaseState;
 
-        private Lease(VectorIndexConcurrentSearcher owner) {
+        private Lease(final VectorIndexConcurrentSearcher owner) {
             this.owner = owner;
+            this.leaseState =
+                    new NativeLeaseState(
+                            owner.state.nativePtr(),
+                            new LongConsumer() {
+                                @Override
+                                public void accept(long ignoredPtr) {
+                                    owner.state.releaseLease();
+                                }
+                            });
+        }
+
+        public boolean isClosed() {
+            return leaseState.isClosed();
         }
 
         public VectorIndexMetadata metadata() {
-            long ptr = requireOpenLease();
-            return owner.ensureMetadata(ptr);
+            long ptr = retainOpenLease();
+            try {
+                return owner.ensureMetadata(ptr);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public int dimension() {
@@ -231,14 +268,23 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
         }
 
         public long allocatedBytes() {
-            long ptr = requireOpenLease();
-            return VectorIndexNative.concurrentSearcherAllocatedBytes(ptr);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.concurrentSearcherAllocatedBytes(ptr);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public VectorSearchResult search(float[] query, VectorSearchParams params) {
             validateQuery(query);
             validateParams(params);
-            return searchValidated(query, params);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.concurrentSearcherSearch(ptr, query, params);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public VectorSearchResult search(
@@ -246,14 +292,26 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
             validateQuery(query);
             validateParams(params);
             validateFilter(roaringFilter);
-            return searchValidated(query, params, roaringFilter);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.concurrentSearcherSearchWithRoaringFilter(
+                        ptr, query, params, roaringFilter);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public VectorSearchBatchResult searchBatch(
                 float[] queries, int queryCount, VectorSearchParams params) {
             validateQueries(queries);
             validateParams(params);
-            return searchBatchValidated(queries, queryCount, params);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.concurrentSearcherSearchBatch(
+                        ptr, queries, queryCount, params);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public VectorSearchBatchResult searchBatch(
@@ -261,48 +319,31 @@ public final class VectorIndexConcurrentSearcher implements AutoCloseable {
             validateQueries(queries);
             validateParams(params);
             validateFilter(roaringFilter);
-            return searchBatchValidated(queries, queryCount, params, roaringFilter);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.concurrentSearcherSearchBatchWithRoaringFilter(
+                        ptr, queries, queryCount, params, roaringFilter);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
-        private VectorSearchResult searchValidated(float[] query, VectorSearchParams params) {
-            long ptr = requireOpenLease();
-            return VectorIndexNative.concurrentSearcherSearch(ptr, query, params);
-        }
-
-        private VectorSearchResult searchValidated(
-                float[] query, VectorSearchParams params, byte[] roaringFilter) {
-            long ptr = requireOpenLease();
-            return VectorIndexNative.concurrentSearcherSearchWithRoaringFilter(
-                    ptr, query, params, roaringFilter);
-        }
-
-        private VectorSearchBatchResult searchBatchValidated(
-                float[] queries, int queryCount, VectorSearchParams params) {
-            long ptr = requireOpenLease();
-            return VectorIndexNative.concurrentSearcherSearchBatch(
-                    ptr, queries, queryCount, params);
-        }
-
-        private VectorSearchBatchResult searchBatchValidated(
-                float[] queries, int queryCount, VectorSearchParams params, byte[] roaringFilter) {
-            long ptr = requireOpenLease();
-            return VectorIndexNative.concurrentSearcherSearchBatchWithRoaringFilter(
-                    ptr, queries, queryCount, params, roaringFilter);
-        }
-
-        private long requireOpenLease() {
+        long retainOpenLease() {
             owner.rejectCallbackReentry();
-            if (closed.get()) {
+            if (!leaseState.tryRetain()) {
                 throw new IllegalStateException("VectorIndexConcurrentSearcher.Lease is closed");
             }
-            return owner.state.nativePtr();
+            return leaseState.nativePtr();
+        }
+
+        void releaseInFlightCall() {
+            leaseState.releaseLease();
         }
 
         @Override
         public void close() {
-            if (closed.compareAndSet(false, true)) {
-                owner.state.releaseLease();
-            }
+            owner.rejectCallbackReentry();
+            leaseState.close();
         }
     }
 }

@@ -54,6 +54,7 @@ public final class VectorIndexConcurrentSearcherTest {
         testAllAlgorithmsSingleAndBatchConcurrentSearch();
         testPreloadAndSharedMemoryPoolAdmissionAndRelease();
         testConcurrentLeaseEvictionSafety();
+        testConcurrentCloseOnSharedLease();
     }
 
     private static void testAllAlgorithmsSingleAndBatchConcurrentSearch() {
@@ -428,6 +429,141 @@ public final class VectorIndexConcurrentSearcherTest {
                     "all native allocations released after concurrent eviction stress: got "
                             + pool.allocatedBytes());
         } finally {
+            pool.close();
+        }
+    }
+
+    private static void testConcurrentCloseOnSharedLease() {
+        final int n = 128;
+        final int d = 8;
+        final float[] vectors = new float[n * d];
+        final long[] ids = new long[n];
+        for (int i = 0; i < n; i++) {
+            ids[i] = i + 10L;
+            for (int j = 0; j < d; j++) {
+                vectors[i * d + j] = (i / 16) * 20.0f + j * 0.1f + (i % 16) * 0.01f;
+            }
+        }
+        final float[] query = Arrays.copyOf(vectors, d);
+        final float[] batchQueries = Arrays.copyOf(vectors, 2 * d);
+
+        Map<String, String> routerOpts = new HashMap<String, String>();
+        routerOpts.put("index.type", "ivf_flat");
+        routerOpts.put("dimension", Integer.toString(d));
+        routerOpts.put("nlist", "8");
+        routerOpts.put("metric", "l2");
+        final byte[] routerPayload;
+        try (VectorIndexTraining coarse = VectorIndexTrainer.train(routerOpts, vectors, n);
+                CentroidRouter initialRouter = CentroidRouter.fromTraining(coarse)) {
+            routerPayload = initialRouter.serialize();
+        }
+
+        final byte[] shardBytes = buildFixture("diskann", "l2", vectors, ids, n, d);
+        final VectorIndexMemoryPool pool = new VectorIndexMemoryPool(64L * 1024 * 1024);
+        final VectorSearchParams params = VectorSearchParams.diskAnn(4, 64);
+        ExecutorService workers = Executors.newFixedThreadPool(7);
+        try {
+            for (int round = 0; round < 20; round++) {
+                VectorIndexConcurrentSearcher searcher = openPooledSearcher(shardBytes, pool);
+                final VectorIndexConcurrentSearcher.Lease sharedSearcherLease =
+                        searcher.tryAcquireLease();
+                check(sharedSearcherLease != null, "shared searcher lease acquired");
+                searcher.close();
+
+                CentroidRouter router = CentroidRouter.deserialize(routerPayload);
+                final CentroidRouter.Lease sharedRouterLease = router.tryAcquireLease();
+                check(sharedRouterLease != null, "shared router lease acquired");
+                router.close();
+
+                final java.util.concurrent.CountDownLatch startGate =
+                        new java.util.concurrent.CountDownLatch(1);
+                List<Future<Void>> futures = new ArrayList<Future<Void>>();
+                for (int t = 0; t < 6; t++) {
+                    final int workerId = t;
+                    futures.add(
+                            workers.submit(
+                                    new Callable<Void>() {
+                                        @Override
+                                        public Void call() throws Exception {
+                                            startGate.await();
+                                            for (int i = 0; i < 32; i++) {
+                                                try {
+                                                    if ((i & 1) == 0) {
+                                                        int[] probes =
+                                                                sharedRouterLease
+                                                                        .findNearestCentroids(
+                                                                                query, 3);
+                                                        check(
+                                                                probes.length == 3,
+                                                                "shared router lease probes");
+                                                    } else {
+                                                        int assigned =
+                                                                sharedRouterLease.assignCentroid(
+                                                                        query);
+                                                        check(
+                                                                assigned >= 0 && assigned < 8,
+                                                                "shared router lease assign");
+                                                    }
+                                                } catch (IllegalStateException closedExpected) {
+                                                    check(
+                                                            sharedRouterLease.isClosed(),
+                                                            "router lease reported closed");
+                                                }
+
+                                                try {
+                                                    if (((workerId + i) & 1) == 0) {
+                                                        VectorSearchResult res =
+                                                                sharedSearcherLease.search(
+                                                                        query, params);
+                                                        check(
+                                                                res.ids()[0] == 10L,
+                                                                "shared searcher lease search");
+                                                    } else {
+                                                        VectorSearchBatchResult batch =
+                                                                sharedSearcherLease.searchBatch(
+                                                                        batchQueries, 2, params);
+                                                        check(
+                                                                batch.idsForQuery(0)[0] == 10L,
+                                                                "shared searcher lease batch");
+                                                    }
+                                                } catch (IllegalStateException closedExpected) {
+                                                    check(
+                                                            sharedSearcherLease.isClosed(),
+                                                            "searcher lease reported closed");
+                                                }
+                                            }
+                                            return null;
+                                        }
+                                    }));
+                }
+
+                futures.add(
+                        workers.submit(
+                                new Callable<Void>() {
+                                    @Override
+                                    public Void call() throws Exception {
+                                        startGate.await();
+                                        Thread.yield();
+                                        sharedRouterLease.close();
+                                        sharedSearcherLease.close();
+                                        return null;
+                                    }
+                                }));
+
+                startGate.countDown();
+                for (Future<Void> future : futures) {
+                    future.get();
+                }
+                check(sharedRouterLease.isClosed(), "shared router lease closed after round");
+                check(sharedSearcherLease.isClosed(), "shared searcher lease closed after round");
+                check(
+                        pool.allocatedBytes() == 0L,
+                        "pool bytes returned to 0 after shared lease round " + round);
+            }
+        } catch (Exception e) {
+            throw new RuntimeException("Concurrent close on shared lease test failed", e);
+        } finally {
+            workers.shutdownNow();
             pool.close();
         }
     }

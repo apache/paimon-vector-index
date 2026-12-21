@@ -21,11 +21,11 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.LongConsumer;
 
 /**
- * Lock-free reference counter for thread-safe native handles.
+ * Lock-free reference counter for thread-safe native handles and pinned leases.
  *
- * <p>Holds one base reference until {@link #close()} is called. Active leases pinned before {@link
- * #close()} keep the native pointer valid and defer native deallocation until the final lease is
- * released.
+ * <p>Holds one base reference until {@link #close()} is called. Active leases or in-flight calls
+ * retained before {@link #close()} keep the underlying handle valid and defer release until the
+ * final retained reference exits.
  */
 final class NativeLeaseState {
     private static final long CLOSED_BIT = 1L << 62;
@@ -66,9 +66,19 @@ final class NativeLeaseState {
     }
 
     void releaseLease() {
-        long previous = state.getAndDecrement();
-        if ((previous & COUNT_MASK) == 1L && (previous & CLOSED_BIT) != 0L) {
-            freeNative();
+        while (true) {
+            long current = state.get();
+            long count = current & COUNT_MASK;
+            if (count == 0L) {
+                throw new IllegalStateException("Native handle lease count underflow");
+            }
+            long next = current - 1L;
+            if (state.compareAndSet(current, next)) {
+                if (count == 1L && (current & CLOSED_BIT) != 0L) {
+                    freeNative();
+                }
+                return;
+            }
         }
     }
 

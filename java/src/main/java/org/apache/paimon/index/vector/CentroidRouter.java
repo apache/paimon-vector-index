@@ -17,7 +17,6 @@
 
 package org.apache.paimon.index.vector;
 
-import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.LongConsumer;
 
 /**
@@ -46,19 +45,27 @@ public final class CentroidRouter implements AutoCloseable {
     private volatile int cachedNlist = -1;
 
     CentroidRouter(long nativePtr) {
-        this.state = new NativeLeaseState(nativePtr, RELEASER);
+        this(nativePtr, RELEASER);
+    }
+
+    CentroidRouter(long nativePtr, LongConsumer releaser) {
+        this.state = new NativeLeaseState(nativePtr, releaser);
     }
 
     static CentroidRouter fromNativePointerForTesting(long nativePtr) {
-        return new CentroidRouter(nativePtr);
+        return new CentroidRouter(nativePtr, RELEASER);
+    }
+
+    static CentroidRouter fromNativePointerForTesting(long nativePtr, LongConsumer releaser) {
+        return new CentroidRouter(nativePtr, releaser);
     }
 
     public byte[] serialize() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.serialize();
+            return VectorIndexNative.serializeRouter(ptr);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -75,30 +82,30 @@ public final class CentroidRouter implements AutoCloseable {
     }
 
     public int dimension() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.dimension();
+            return ensureDimension(ptr);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
     public int nlist() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.nlist();
+            return ensureNlist(ptr);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
     /** Approximate native memory retained by the coarse centroid matrix in bytes. */
     public long retainedBytes() {
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.retainedBytes();
+            return (long) ensureDimension(ptr) * ensureNlist(ptr) * Float.BYTES;
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -106,11 +113,11 @@ public final class CentroidRouter implements AutoCloseable {
         if (vector == null) {
             throw new NullPointerException("vector");
         }
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.assignCentroidValidated(vector);
+            return VectorIndexNative.assignCentroid(ptr, vector);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -121,11 +128,11 @@ public final class CentroidRouter implements AutoCloseable {
         if (nprobe <= 0) {
             throw new IllegalArgumentException("nprobe must be positive");
         }
-        Lease lease = acquireLease();
+        long ptr = retainOpen();
         try {
-            return lease.findNearestCentroidsValidated(query, nprobe);
+            return VectorIndexNative.findNearestCentroids(ptr, query, nprobe);
         } finally {
-            lease.close();
+            state.releaseLease();
         }
     }
 
@@ -145,12 +152,11 @@ public final class CentroidRouter implements AutoCloseable {
         state.close();
     }
 
-    private Lease acquireLease() {
-        Lease lease = tryAcquireLease();
-        if (lease == null) {
+    private long retainOpen() {
+        if (!state.tryRetain()) {
             throw new IllegalStateException("CentroidRouter is closed");
         }
-        return lease;
+        return state.nativePtr();
     }
 
     private int ensureDimension(long ptr) {
@@ -171,37 +177,77 @@ public final class CentroidRouter implements AutoCloseable {
         return count;
     }
 
-    /** Pinned reference keeping a {@link CentroidRouter} alive across concurrent eviction. */
+    /**
+     * Pinned reference keeping a {@link CentroidRouter} alive across concurrent eviction until
+     * {@link #close()} and all in-flight calls on this lease have completed.
+     */
     public static final class Lease implements AutoCloseable {
         private final CentroidRouter owner;
-        private final AtomicBoolean closed = new AtomicBoolean(false);
+        private final NativeLeaseState leaseState;
 
-        private Lease(CentroidRouter owner) {
+        private Lease(final CentroidRouter owner) {
             this.owner = owner;
+            this.leaseState =
+                    new NativeLeaseState(
+                            owner.state.nativePtr(),
+                            new LongConsumer() {
+                                @Override
+                                public void accept(long ignoredPtr) {
+                                    owner.state.releaseLease();
+                                }
+                            });
+        }
+
+        public boolean isClosed() {
+            return leaseState.isClosed();
         }
 
         public byte[] serialize() {
-            return VectorIndexNative.serializeRouter(requireOpenLease());
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.serializeRouter(ptr);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public int dimension() {
-            return owner.ensureDimension(requireOpenLease());
+            long ptr = retainOpenLease();
+            try {
+                return owner.ensureDimension(ptr);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public int nlist() {
-            return owner.ensureNlist(requireOpenLease());
+            long ptr = retainOpenLease();
+            try {
+                return owner.ensureNlist(ptr);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public long retainedBytes() {
-            long ptr = requireOpenLease();
-            return (long) owner.ensureDimension(ptr) * owner.ensureNlist(ptr) * Float.BYTES;
+            long ptr = retainOpenLease();
+            try {
+                return (long) owner.ensureDimension(ptr) * owner.ensureNlist(ptr) * Float.BYTES;
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public int assignCentroid(float[] vector) {
             if (vector == null) {
                 throw new NullPointerException("vector");
             }
-            return assignCentroidValidated(vector);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.assignCentroid(ptr, vector);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
         public int[] findNearestCentroids(float[] query, int nprobe) {
@@ -211,29 +257,28 @@ public final class CentroidRouter implements AutoCloseable {
             if (nprobe <= 0) {
                 throw new IllegalArgumentException("nprobe must be positive");
             }
-            return findNearestCentroidsValidated(query, nprobe);
+            long ptr = retainOpenLease();
+            try {
+                return VectorIndexNative.findNearestCentroids(ptr, query, nprobe);
+            } finally {
+                releaseInFlightCall();
+            }
         }
 
-        private int assignCentroidValidated(float[] vector) {
-            return VectorIndexNative.assignCentroid(requireOpenLease(), vector);
-        }
-
-        private int[] findNearestCentroidsValidated(float[] query, int nprobe) {
-            return VectorIndexNative.findNearestCentroids(requireOpenLease(), query, nprobe);
-        }
-
-        private long requireOpenLease() {
-            if (closed.get()) {
+        long retainOpenLease() {
+            if (!leaseState.tryRetain()) {
                 throw new IllegalStateException("CentroidRouter.Lease is closed");
             }
-            return owner.state.nativePtr();
+            return leaseState.nativePtr();
+        }
+
+        void releaseInFlightCall() {
+            leaseState.releaseLease();
         }
 
         @Override
         public void close() {
-            if (closed.compareAndSet(false, true)) {
-                owner.state.releaseLease();
-            }
+            leaseState.close();
         }
     }
 }

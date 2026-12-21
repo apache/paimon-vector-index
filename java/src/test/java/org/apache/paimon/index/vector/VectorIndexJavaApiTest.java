@@ -20,6 +20,12 @@ package org.apache.paimon.index.vector;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.LongConsumer;
 
 public class VectorIndexJavaApiTest {
 
@@ -36,7 +42,9 @@ public class VectorIndexJavaApiTest {
         testClosedReaderRejectsOperations();
         testClosedMemoryPoolRejectsOperations();
         testClosedConcurrentSearcherRejectsOperations();
+        testConcurrentSearcherLeaseDefersReleaseAndRejectsCallbackReentry();
         testClosedCentroidRouterRejectsOperations();
+        testCentroidRouterLeaseDefersReleaseDuringInFlightCall();
         testClosedTrainerRejectsOperations();
         testClosedTrainingRejectsOperations();
         testClosedWriterRejectsOperations();
@@ -407,6 +415,286 @@ public class VectorIndexJavaApiTest {
                 searcher.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1));
             }
         });
+    }
+
+    private static void testConcurrentSearcherLeaseDefersReleaseAndRejectsCallbackReentry() {
+        final NativeCallbackContext callbackContext = new NativeCallbackContext();
+        final AtomicInteger releaseCount = new AtomicInteger();
+        final AtomicLong releasedPtr = new AtomicLong();
+        final VectorIndexConcurrentSearcher searcher =
+                VectorIndexConcurrentSearcher.fromNativePointerForTesting(
+                        42L,
+                        callbackContext,
+                        new LongConsumer() {
+                            @Override
+                            public void accept(long ptr) {
+                                releaseCount.incrementAndGet();
+                                releasedPtr.set(ptr);
+                            }
+                        });
+
+        final VectorIndexConcurrentSearcher.Lease lease = searcher.tryAcquireLease();
+        if (lease == null || lease.isClosed()) {
+            throw new AssertionError("expected open lease");
+        }
+
+        // Evict owner so only the lease keeps the native pointer alive.
+        searcher.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(searcher.isClosed()));
+        assertEquals(0, releaseCount.get());
+
+        // Callback reentry on the lease must be rejected without closing or releasing the lease.
+        callbackContext.enter();
+        try {
+            assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    lease.close();
+                }
+            });
+            assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    lease.metadata();
+                }
+            });
+            assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    lease.allocatedBytes();
+                }
+            });
+            assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    lease.search(new float[] {0.0f}, new VectorSearchParams(1, 1));
+                }
+            });
+            assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+                @Override
+                public void run() {
+                    lease.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1));
+                }
+            });
+        } finally {
+            callbackContext.exit();
+        }
+        assertEquals(Boolean.FALSE, Boolean.valueOf(lease.isClosed()));
+        assertEquals(0, releaseCount.get());
+
+        // Simulate an in-flight call on Thread A while Thread B closes the same lease.
+        final CountDownLatch enteredCall = new CountDownLatch(1);
+        final CountDownLatch finishCall = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerError = new AtomicReference<Throwable>();
+        Thread inFlightWorker =
+                new Thread(
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    long ptr = lease.retainOpenLease();
+                                    try {
+                                        assertEquals(42L, ptr);
+                                        enteredCall.countDown();
+                                        if (!finishCall.await(10L, TimeUnit.SECONDS)) {
+                                            throw new AssertionError("timed out awaiting finishCall");
+                                        }
+                                    } finally {
+                                        lease.releaseInFlightCall();
+                                    }
+                                } catch (Throwable t) {
+                                    workerError.set(t);
+                                }
+                            }
+                        });
+        inFlightWorker.start();
+        try {
+            if (!enteredCall.await(10L, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out awaiting enteredCall");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+
+        // Concurrent close() on the same lease must mark it closed, reject new calls, and defer
+        // native release until the in-flight call exits.
+        lease.close();
+        lease.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(lease.isClosed()));
+        assertEquals(0, releaseCount.get());
+
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.metadata();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.dimension();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.allocatedBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.search(new float[] {0.0f}, new VectorSearchParams(1, 1));
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.search(new float[] {0.0f}, new VectorSearchParams(1, 1), new byte[] {1});
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.searchBatch(new float[] {0.0f}, 1, new VectorSearchParams(1, 1));
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.searchBatch(
+                        new float[] {0.0f}, 1, new VectorSearchParams(1, 1), new byte[] {1});
+            }
+        });
+        assertEquals(0, releaseCount.get());
+
+        finishCall.countDown();
+        try {
+            inFlightWorker.join(10000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+        if (workerError.get() != null) {
+            throw new AssertionError("in-flight worker failed", workerError.get());
+        }
+        assertEquals(1, releaseCount.get());
+        assertEquals(42L, releasedPtr.get());
+    }
+
+    private static void testCentroidRouterLeaseDefersReleaseDuringInFlightCall() {
+        final AtomicInteger releaseCount = new AtomicInteger();
+        final AtomicLong releasedPtr = new AtomicLong();
+        final CentroidRouter router =
+                CentroidRouter.fromNativePointerForTesting(
+                        99L,
+                        new LongConsumer() {
+                            @Override
+                            public void accept(long ptr) {
+                                releaseCount.incrementAndGet();
+                                releasedPtr.set(ptr);
+                            }
+                        });
+
+        final CentroidRouter.Lease lease = router.tryAcquireLease();
+        if (lease == null || lease.isClosed()) {
+            throw new AssertionError("expected open router lease");
+        }
+
+        router.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(router.isClosed()));
+        assertEquals(0, releaseCount.get());
+
+        final CountDownLatch enteredCall = new CountDownLatch(1);
+        final CountDownLatch finishCall = new CountDownLatch(1);
+        final AtomicReference<Throwable> workerError = new AtomicReference<Throwable>();
+        Thread inFlightWorker =
+                new Thread(
+                        new Runnable() {
+                            @Override
+                            public void run() {
+                                try {
+                                    long ptr = lease.retainOpenLease();
+                                    try {
+                                        assertEquals(99L, ptr);
+                                        enteredCall.countDown();
+                                        if (!finishCall.await(10L, TimeUnit.SECONDS)) {
+                                            throw new AssertionError("timed out awaiting finishCall");
+                                        }
+                                    } finally {
+                                        lease.releaseInFlightCall();
+                                    }
+                                } catch (Throwable t) {
+                                    workerError.set(t);
+                                }
+                            }
+                        });
+        inFlightWorker.start();
+        try {
+            if (!enteredCall.await(10L, TimeUnit.SECONDS)) {
+                throw new AssertionError("timed out awaiting enteredCall");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+
+        lease.close();
+        lease.close();
+        assertEquals(Boolean.TRUE, Boolean.valueOf(lease.isClosed()));
+        assertEquals(0, releaseCount.get());
+
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.serialize();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.dimension();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.nlist();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.retainedBytes();
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.assignCentroid(new float[] {0.0f});
+            }
+        });
+        assertThrows(IllegalStateException.class, new ThrowingRunnable() {
+            @Override
+            public void run() {
+                lease.findNearestCentroids(new float[] {0.0f}, 1);
+            }
+        });
+        assertEquals(0, releaseCount.get());
+
+        finishCall.countDown();
+        try {
+            inFlightWorker.join(10000L);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new RuntimeException(e);
+        }
+        if (workerError.get() != null) {
+            throw new AssertionError("in-flight router worker failed", workerError.get());
+        }
+        assertEquals(1, releaseCount.get());
+        assertEquals(99L, releasedPtr.get());
     }
 
     private static void testClosedCentroidRouterRejectsOperations() {
