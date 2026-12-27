@@ -286,6 +286,39 @@ fn checked_list_bytes(count: usize, bytes_per_entry: usize) -> io::Result<usize>
 
 /// Write a complete IVF-PQ index with delta-varint ID encoding.
 pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()> {
+    write_index_impl(index, out, false)
+}
+
+/// Write v1 lists with each non-empty PQ code array at a 16-byte file offset.
+/// This also aligns the code addresses when the index is mapped at a 16-byte
+/// boundary. Up to 15 zero bytes precede each list, outside its payload.
+/// Use [`write_index`] for the default packed layout.
+pub fn write_index_with_aligned_codes(
+    index: &IVFPQIndex,
+    out: &mut dyn SeekWrite,
+) -> io::Result<()> {
+    write_index_impl(index, out, true)
+}
+
+const CODE_ALIGNMENT: usize = 16;
+
+fn code_padding(offset: u64, id_bytes_len: usize) -> io::Result<usize> {
+    let overflow = || io::Error::new(io::ErrorKind::InvalidInput, "IVFPQ alignment overflow");
+    let codes = offset
+        .checked_add(12)
+        .and_then(|pos| pos.checked_add(id_bytes_len as u64))
+        .ok_or_else(overflow)?;
+    let aligned = codes
+        .checked_next_multiple_of(CODE_ALIGNMENT as u64)
+        .ok_or_else(overflow)?;
+    Ok((aligned - codes) as usize)
+}
+
+fn write_index_impl(
+    index: &IVFPQIndex,
+    out: &mut dyn SeekWrite,
+    align_codes: bool,
+) -> io::Result<()> {
     let d = index.d;
     let nlist = index.nlist;
     let m = index.pq.m();
@@ -351,6 +384,7 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
             base_id,
             order: indices,
             id_bytes,
+            padding: 0,
         });
     }
 
@@ -398,12 +432,19 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
     let mut current_offset = data_start;
 
     for i in 0..nlist {
+        let list = &mut sorted_lists[i];
+        let count = list.order.len();
+        if align_codes && count > 0 {
+            // Keep the variable-length ID prefix adjacent to its codes.
+            list.padding = code_padding(current_offset, list.id_bytes.len())?;
+            // code_padding checked the sum including the entire prefix.
+            current_offset += list.padding as u64;
+        }
         list_offsets[i] = u64_to_i64(current_offset, "list offset")?;
-        let count = sorted_lists[i].order.len();
         list_counts[i] = usize_to_i32(count, "list count")?;
         if count > 0 {
             // base_id(8) + id_bytes_len(4) + id_bytes + codes
-            let id_bytes_len = sorted_lists[i].id_bytes.len();
+            let id_bytes_len = list.id_bytes.len();
             list_id_bytes_lens[i] = usize_to_i32(id_bytes_len, "delta ID section")?;
             let code_bytes = checked_list_bytes(count, code_size)?;
             let list_bytes = 12usize
@@ -433,6 +474,9 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
         let list = &sorted_lists[i];
         if list.order.is_empty() {
             continue;
+        }
+        if list.padding != 0 {
+            out.write_all(&[0; CODE_ALIGNMENT][..list.padding])?;
         }
         // base_id
         write_i64_le(out, list.base_id)?;
@@ -480,6 +524,7 @@ struct SortedPqListMetadata {
     base_id: i64,
     order: Vec<usize>,
     id_bytes: Vec<u8>,
+    padding: usize,
 }
 
 fn usize_to_i32(value: usize, field: &str) -> io::Result<i32> {
@@ -1452,6 +1497,84 @@ mod tests {
                 result?;
             }
             Ok(())
+        }
+    }
+
+    #[test]
+    fn aligned_pq_padding_covers_every_residue_and_checks_overflow() {
+        for offset in 0..16 {
+            for length in 1..=16 {
+                let pad = code_padding(offset, length).unwrap();
+                assert!(pad < 16);
+                assert_eq!((offset as usize + pad + 12 + length) % 16, 0);
+            }
+        }
+        assert!(code_padding(u64::MAX, 1).is_err());
+        assert!(code_padding(u64::MAX - 13, 1).is_err());
+    }
+
+    #[test]
+    fn aligned_pq_preserves_v1_payloads_and_search_with_and_without_preload() {
+        use crate::index::{VectorIndexReader, VectorSearchParams};
+        for bits in [4, 8] {
+            let mut index = IVFPQIndex::with_nbits(8, 5, 4, bits, MetricType::L2, false);
+            index.set_quantizer_centroids(vec![0.; 40]);
+            index
+                .pq
+                .set_centroids((0..8 * (1 << bits)).map(|i| (i % 11) as f32).collect());
+            index.ids[0] = vec![17];
+            index.ids[2] = vec![33_000, 2, 300, 10];
+            index.ids[3] = (500..540).collect();
+            let width = index.pq.code_size();
+            for i in 0..index.nlist {
+                index.codes[i] = (0..index.ids[i].len() * width).map(|v| v as u8).collect();
+            }
+
+            let mut packed = Vec::new();
+            let mut aligned = Vec::new();
+            write_index(&index, &mut PosWriter::new(&mut packed)).unwrap();
+            write_index_with_aligned_codes(&index, &mut PosWriter::new(&mut aligned)).unwrap();
+            assert!(aligned.len() > packed.len());
+            let mut a = IVFPQIndexReader::open(Cursor::new(&packed)).unwrap();
+            let mut b = IVFPQIndexReader::open(Cursor::new(&aligned)).unwrap();
+            a.ensure_loaded().unwrap();
+            b.ensure_loaded().unwrap();
+            let mut end = a.list_offsets[0] as usize;
+            assert_eq!(
+                &packed[..end - 16 * index.nlist],
+                &aligned[..end - 16 * index.nlist]
+            );
+            for i in 0..index.nlist {
+                let start = b.list_offsets[i] as usize;
+                if index.ids[i].is_empty() {
+                    assert_eq!(start, end);
+                    continue;
+                }
+                assert!(start - end < 16);
+                assert!(aligned[end..start].iter().all(|&b| b == 0));
+                let codes = start + 12 + b.list_id_bytes_lens[i] as usize;
+                assert_eq!(codes % 16, 0);
+                end = codes + width * index.ids[i].len();
+                let old = a.list_offsets[i] as usize;
+                assert_eq!(
+                    &aligned[start..end],
+                    &packed[old..old + a.list_payload_len(i).unwrap()]
+                );
+                assert_eq!(
+                    a.read_inverted_list(i).unwrap(),
+                    b.read_inverted_list(i).unwrap()
+                );
+            }
+            assert_eq!(end, aligned.len());
+            let q = [0.5; 8];
+            let params = VectorSearchParams::new(10, index.nlist);
+            let mut reader = VectorIndexReader::open(Cursor::new(packed)).unwrap();
+            let expected = reader.search(&q, params).unwrap();
+            let mut reader = VectorIndexReader::open(Cursor::new(aligned)).unwrap();
+            assert_eq!(reader.search(&q, params).unwrap(), expected);
+            assert!(reader.preload().unwrap());
+            assert_eq!(reader.search(&q, params).unwrap(), expected);
+            assert_eq!(reader.search_stats().read_calls, 0);
         }
     }
 
