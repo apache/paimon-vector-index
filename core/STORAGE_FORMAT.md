@@ -304,6 +304,13 @@ For 8-bit PQ, each vector has `m` code bytes and the stored code layout is
 `codes[sub][vector]`. For 4-bit PQ, each byte stores two subquantizers and the
 stored layout is `codes[pair][vector]`.
 
+The default writer packs the payloads consecutively. The Rust function
+`io::write_index_with_aligned_codes` inserts 0 to 15 zero bytes **before**
+each non-empty list so that `offset + 12 + id_bytes_len` is a multiple of
+16. Each offset still points to `base_id`. Padding belongs to neither list
+and does not contribute to any count or ID length. Readers use the offset
+table to locate each list and derive its size from the fields above.
+
 ## IVF-FLAT v1
 
 Magic: `IVFL` (`0x4956464C`). Version: `1`. Header size: 64 bytes.
