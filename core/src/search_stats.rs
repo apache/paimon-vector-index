@@ -250,6 +250,14 @@ impl<R: SeekRead> ObservedReader<R> {
 }
 
 impl<R: SeekRead> SeekRead for ObservedReader<R> {
+    fn shared_image(&self) -> Option<crate::io::SharedImage> {
+        // A successful preload takes precedence, including on existing forks.
+        if self.preload.is_loaded() {
+            return None;
+        }
+        self.inner.shared_image()
+    }
+
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
         if self.preload.read(ranges)? {
             return Ok(());

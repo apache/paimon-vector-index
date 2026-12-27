@@ -67,6 +67,10 @@ pub struct SeekReadCapabilities {
     pub max_ranges_per_pread: usize,
 }
 
+/// An existing immutable input, such as a read-only mapping. The owner must
+/// return the same slice at the same address for its entire lifetime.
+pub type SharedImage = std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// Positional access to one immutable byte sequence.
 ///
 /// Implementations must return the same bytes for the lifetime of an opened
@@ -78,6 +82,18 @@ pub trait SeekRead: Send {
     /// them concurrently when the underlying source supports independent
     /// positional reads.
     fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()>;
+
+    /// Optionally share the complete input starting at offset zero. Its bytes
+    /// must match `pread`. Return a cheap clone of existing storage, without
+    /// reading or allocating an image on demand. Input storage belongs to the
+    /// caller and is outside the reader's cache budget.
+    ///
+    /// IVF-PQ can scan aligned codes directly from this image. Other reads,
+    /// including metadata, unaligned lists and streamed chunks, still use
+    /// `pread`. Direct accesses do not count as storage requests.
+    fn shared_image(&self) -> Option<SharedImage> {
+        None
+    }
 
     /// Creates an independent handle to the same immutable byte sequence when supported.
     fn try_clone_reader(&self) -> io::Result<Option<Self>>
@@ -990,6 +1006,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             (0..list_ids.len()).map(|_| None).collect();
         let mut metas = Vec::new();
         let mut payloads = Vec::new();
+        let image = self.reader.inner.shared_image();
 
         for (input_idx, &list_id) in list_ids.iter().enumerate() {
             if list_id >= self.nlist {
@@ -1023,6 +1040,19 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                         "inverted list payload size overflow",
                     )
                 })?;
+            let code_start = 12 + id_bytes_len as usize;
+            if let Some(image) = &image {
+                if let Some(payload) = ListPayload::shared(image, offset, payload_len, code_start)?
+                {
+                    results[input_idx] = Some(decode_delta_list_payload(
+                        list_id,
+                        payload,
+                        count,
+                        id_bytes_len,
+                    )?);
+                    continue;
+                }
+            }
             metas.push(BatchedListRead {
                 input_idx,
                 list_id,
@@ -1030,10 +1060,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                 offset,
                 id_bytes_len,
             });
-            payloads.push(AlignedCodePayload::new(
-                payload_len,
-                12 + id_bytes_len as usize,
-            )?);
+            payloads.push(AlignedCodePayload::new(payload_len, code_start)?);
         }
 
         if !metas.is_empty() {
@@ -1048,7 +1075,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             for (meta, payload) in metas.into_iter().zip(payloads) {
                 results[meta.input_idx] = Some(decode_delta_list_payload(
                     meta.list_id,
-                    payload,
+                    ListPayload::Owned(payload),
                     meta.count,
                     meta.id_bytes_len,
                 )?);
@@ -1305,10 +1332,63 @@ impl AlignedCodePayload {
     }
 }
 
+// Keep mutable pread destinations separate from immutable input views.
+enum ListPayload {
+    Owned(AlignedCodePayload),
+    Shared {
+        image: SharedImage,
+        range: std::ops::Range<usize>,
+        code_start: usize,
+    },
+}
+
+impl ListPayload {
+    fn shared(
+        image: &SharedImage,
+        offset: u64,
+        len: usize,
+        code_start: usize,
+    ) -> io::Result<Option<Self>> {
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid IVF-PQ image range");
+        let start = usize::try_from(offset).map_err(|_| invalid())?;
+        let end = start.checked_add(len).ok_or_else(invalid)?;
+        let range = start..end;
+        let bytes = image
+            .as_ref()
+            .as_ref()
+            .get(range.clone())
+            .ok_or_else(invalid)?;
+        let codes = bytes.get(code_start..).ok_or_else(invalid)?;
+        // The start of the image itself may be unaligned.
+        if codes.as_ptr().align_offset(AlignedCodePayload::ALIGNMENT) != 0 {
+            return Ok(None);
+        }
+        Ok(Some(Self::Shared {
+            image: image.clone(),
+            range,
+            code_start,
+        }))
+    }
+
+    fn read_bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(payload) => payload.read_bytes(),
+            Self::Shared { image, range, .. } => &image.as_ref().as_ref()[range.clone()],
+        }
+    }
+
+    fn codes(&self) -> &[u8] {
+        match self {
+            Self::Owned(payload) => payload.codes(),
+            Self::Shared { code_start, .. } => &self.read_bytes()[*code_start..],
+        }
+    }
+}
+
 pub(crate) struct InvertedListPayload {
     pub(crate) list_id: usize,
     pub(crate) ids: Vec<i64>,
-    payload: AlignedCodePayload,
+    payload: ListPayload,
 }
 
 impl InvertedListPayload {
@@ -1316,7 +1396,7 @@ impl InvertedListPayload {
         Self {
             list_id,
             ids: Vec::new(),
-            payload: AlignedCodePayload::empty(),
+            payload: ListPayload::Owned(AlignedCodePayload::empty()),
         }
     }
 
@@ -1345,7 +1425,7 @@ struct BatchedListRead {
 
 fn decode_delta_list_payload(
     list_id: usize,
-    payload: AlignedCodePayload,
+    payload: ListPayload,
     count: usize,
     id_bytes_len_from_table: i32,
 ) -> io::Result<InvertedListPayload> {
@@ -1677,6 +1757,161 @@ mod tests {
         assert!(decoded + wire <= budget);
         assert!(retained + lists <= budget);
         assert!(decoded + wire + lists > budget);
+    }
+
+    struct Window {
+        bytes: Vec<u8>,
+        start: usize,
+    }
+
+    impl AsRef<[u8]> for Window {
+        fn as_ref(&self) -> &[u8] {
+            &self.bytes[self.start..]
+        }
+    }
+
+    #[derive(Clone)]
+    struct SharedInput {
+        image: SharedImage,
+        accesses: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl SeekRead for SharedInput {
+        fn shared_image(&self) -> Option<SharedImage> {
+            self.accesses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(self.image.clone())
+        }
+
+        fn pread(&mut self, ranges: &mut [ReadRequest<'_>]) -> io::Result<()> {
+            self.accesses
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Cursor::new(self.image.as_ref().as_ref()).pread(ranges)
+        }
+
+        fn try_clone_reader(&self) -> io::Result<Option<Self>> {
+            Ok(Some(self.clone()))
+        }
+    }
+
+    fn shared_input(shift: usize) -> SharedInput {
+        // With four one-byte deltas the first codes are naturally aligned.
+        // The next list has just one delta and needs an aligned copy.
+        let mut index = IVFPQIndex::new(4, 3, 4, MetricType::L2, false);
+        index.set_quantizer_centroids(vec![0.; 12]);
+        index
+            .pq
+            .set_centroids((0..1024).map(|i| (i % 256) as f32).collect());
+        index.ids[0] = vec![1, 2, 3, 4];
+        index.codes[0] = (0..16).collect();
+        index.ids[1] = vec![5];
+        index.codes[1] = vec![1; 4];
+        let mut data = Vec::new();
+        write_index(&index, &mut PosWriter::new(&mut data)).unwrap();
+        let mut bytes = vec![0; data.len() + 16];
+        let start = bytes.as_ptr().align_offset(16) + shift;
+        bytes[start..start + data.len()].copy_from_slice(&data);
+        bytes.truncate(start + data.len());
+        SharedInput {
+            image: Arc::new(Window { bytes, start }),
+            accesses: Default::default(),
+        }
+    }
+
+    #[test]
+    fn shared_pq_codes_keep_the_input_alive_and_batch_only_unaligned_lists() {
+        let input = shared_input(0);
+        let weak = Arc::downgrade(&input.image);
+        let mut reader = IVFPQIndexReader::open(input).unwrap();
+        reader.ensure_loaded().unwrap();
+        let offset = reader.list_offsets[0] as usize + 16;
+        let expected = reader.reader.inner.inner_mut().image.as_ref().as_ref()[offset..].as_ptr();
+        reader.begin_read_metrics();
+        let lists = reader.read_inverted_list_payloads(&[1, 2, 0, 1]).unwrap();
+        let metrics = reader.end_read_metrics();
+        assert_eq!(metrics.calls, 1);
+        assert_eq!(
+            metrics.requested_bytes,
+            2 * reader.list_payload_len(1).unwrap()
+        );
+        drop(reader);
+        assert_eq!(lists[2].codes().as_ptr(), expected);
+        assert_eq!(lists[2].codes()[1], 4);
+        assert!(lists[1].codes().is_empty());
+        assert_eq!(lists[0].ids, [5]);
+        assert_eq!(lists[3].codes(), [1; 4]);
+        drop(lists);
+        assert!(weak.upgrade().is_none());
+
+        let mut reader = IVFPQIndexReader::open(shared_input(1)).unwrap();
+        reader.ensure_loaded().unwrap();
+        reader.begin_read_metrics();
+        let list = reader.read_inverted_list_payloads(&[0]).unwrap();
+        assert_eq!(reader.end_read_metrics().calls, 1);
+        assert_eq!(
+            list[0]
+                .codes()
+                .as_ptr()
+                .align_offset(AlignedCodePayload::ALIGNMENT),
+            0
+        );
+    }
+
+    #[test]
+    fn shared_pq_rejects_invalid_extents_and_headers() {
+        let image = shared_input(0).image;
+        for (offset, len, prefix) in [(u64::MAX, 1, 0), (1, usize::MAX, 0), (0, 1, 2)] {
+            assert!(ListPayload::shared(&image, offset, len, prefix).is_err());
+        }
+        let mut reader = IVFPQIndexReader::open(shared_input(0)).unwrap();
+        reader.ensure_loaded().unwrap();
+        reader.list_offsets[0] = 48; // Zeroed reserved bytes cannot match the ID length.
+        assert!(reader.read_inverted_list(0).is_err());
+        reader.list_offsets[0] = image.as_ref().as_ref().len() as i64 - 1;
+        assert!(reader.read_inverted_list(0).is_err());
+    }
+
+    #[test]
+    fn shared_pq_respects_preload_and_counts_only_adapter_reads() {
+        use crate::index::{VectorIndexReader, VectorIndexReaderOptions, VectorSearchParams};
+        use std::sync::atomic::Ordering;
+        let input = shared_input(0);
+        let mut baseline =
+            VectorIndexReader::open(Cursor::new(input.image.as_ref().as_ref())).unwrap();
+        let params = VectorSearchParams::new(3, 3);
+        let q = [1.; 4];
+        let expected = baseline.search(&q, params).unwrap();
+        let mut small =
+            VectorIndexReader::open_with_options(input.clone(), VectorIndexReaderOptions::new(1))
+                .unwrap();
+        assert!(!small.preload().unwrap());
+        assert_eq!(small.search(&q, params).unwrap(), expected);
+        let stats = small.search_stats();
+        assert_eq!(
+            (stats.read_calls, stats.read_ranges, stats.read_bytes),
+            (1, 1, 17)
+        );
+
+        let mut reader = VectorIndexReader::open(input.clone()).unwrap();
+        let shared = reader.concurrent_searcher().unwrap().unwrap();
+        let queries = q.repeat(2);
+        assert_eq!(
+            reader.search_batch(&queries, 2, params).unwrap(),
+            baseline.search_batch(&queries, 2, params).unwrap()
+        );
+        assert_eq!(reader.search_stats().read_bytes, 17);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| assert_eq!(shared.search(&q, params, None).unwrap(), expected));
+            }
+        });
+        assert!(reader.preload().unwrap());
+        let before = input.accesses.load(Ordering::Relaxed);
+        assert_eq!(reader.search(&q, params).unwrap(), expected);
+        assert_eq!(reader.search_stats().read_calls, 0);
+        drop(reader);
+        assert_eq!(shared.search(&q, params, None).unwrap(), expected);
+        assert_eq!(input.accesses.load(Ordering::Relaxed), before);
     }
 
     #[test]
