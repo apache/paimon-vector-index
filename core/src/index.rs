@@ -3052,7 +3052,12 @@ fn invalid_input(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
-fn validate_vectors(data: &[f32], n: usize, dimension: usize, value_name: &str) -> io::Result<()> {
+pub(crate) fn validate_vectors(
+    data: &[f32],
+    n: usize,
+    dimension: usize,
+    value_name: &str,
+) -> io::Result<()> {
     validate_positive(n, "vector count")?;
     let expected_len = n.checked_mul(dimension).ok_or_else(|| {
         io::Error::new(

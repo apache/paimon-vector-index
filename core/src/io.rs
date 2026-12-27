@@ -30,6 +30,9 @@ use std::io;
 use std::mem::size_of;
 use std::time::{Duration, Instant};
 
+mod spill;
+pub use spill::IvfPqSpillWriter;
+
 pub const MAGIC: u32 = 0x49565051; // "IVPQ"
 pub const VERSION: u32 = 1;
 pub const HEADER_SIZE: usize = 64;
@@ -286,6 +289,14 @@ fn checked_list_bytes(count: usize, bytes_per_entry: usize) -> io::Result<usize>
 
 /// Write a complete IVF-PQ index with delta-varint ID encoding.
 pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()> {
+    write_index_impl(index, out, None)
+}
+
+fn write_index_impl(
+    index: &IVFPQIndex,
+    out: &mut dyn SeekWrite,
+    mut spill: Option<spill::SpillReader<'_>>,
+) -> io::Result<()> {
     let d = index.d;
     let nlist = index.nlist;
     let m = index.pq.m();
@@ -327,7 +338,11 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
     for i in 0..nlist {
         let count = index.ids[i].len();
         let expected_code_bytes = checked_list_bytes(count, code_size)?;
-        if index.codes[i].len() != expected_code_bytes {
+        let actual_code_bytes = match &spill {
+            Some(reader) => reader.len(i)?,
+            None => index.codes[i].len(),
+        };
+        if actual_code_bytes != expected_code_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!("IVFPQ code length mismatch at list {i}"),
@@ -429,6 +444,7 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
 
     // Write inverted list data
     let mut transposed = Vec::new();
+    let mut buffer = Vec::new();
     for i in 0..nlist {
         let list = &sorted_lists[i];
         if list.order.is_empty() {
@@ -442,7 +458,13 @@ pub fn write_index(index: &IVFPQIndex, out: &mut dyn SeekWrite) -> io::Result<()
         // PQ codes — transpose for cache-friendly SIMD scan. Blocking keeps
         // both the row-major source and column-major destination hot while the
         // writer applies the row-ID sort permutation.
-        transpose_sorted_pq_codes(&index.codes[i], &list.order, code_size, &mut transposed);
+        let codes = if let Some(reader) = &mut spill {
+            reader.read(i, &mut buffer)?;
+            &buffer
+        } else {
+            &index.codes[i]
+        };
+        transpose_sorted_pq_codes(codes, &list.order, code_size, &mut transposed);
         out.write_all(&transposed)?;
     }
 
