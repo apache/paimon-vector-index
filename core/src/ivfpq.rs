@@ -276,12 +276,13 @@ impl IVFPQIndex {
         self.pq.train_with_config(&pq_train_data, n, pq_config);
     }
 
+    pub(crate) const ADD_BATCH_SIZE: usize = 32768;
+
     /// Add vectors in batches (Faiss-style: batch assign → batch residual → batch encode).
     pub fn add(&mut self, data: &[f32], ids: &[i64], n: usize) {
-        const BATCH_SIZE: usize = 32768;
         let mut offset = 0;
         while offset < n {
-            let batch_n = (n - offset).min(BATCH_SIZE);
+            let batch_n = (n - offset).min(Self::ADD_BATCH_SIZE);
             self.add_batch(
                 &data[offset * self.d..(offset + batch_n) * self.d],
                 &ids[offset..offset + batch_n],
