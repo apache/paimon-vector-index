@@ -88,17 +88,17 @@ fn run_scenario(s: &Scenario) {
 
     // Mirrored phases for attribution only.
     let t_prep = Instant::now();
-    let effective_data = data[..s.n * s.d].to_vec();
+    let effective_data = &data[..s.n * s.d];
     let prep_secs = t_prep.elapsed().as_secs_f64();
 
     let km_config = KMeansConfig::default();
     let t_coarse = Instant::now();
-    let centroids = kmeans::kmeans_train(&km_config, &effective_data, s.n, s.d, s.nlist);
+    let centroids = kmeans::kmeans_train(&km_config, effective_data, s.n, s.d, s.nlist);
     let coarse_secs = t_coarse.elapsed().as_secs_f64();
 
     let mut pq = ProductQuantizer::new(s.d, s.pq_m);
     let t_pq = Instant::now();
-    pq.train(&effective_data, s.n);
+    pq.train(effective_data, s.n);
     let pq_secs = t_pq.elapsed().as_secs_f64();
 
     // Keep results observable so nothing is optimized away.

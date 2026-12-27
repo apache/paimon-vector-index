@@ -226,15 +226,7 @@ impl IVFPQIndex {
     ) {
         let d = self.d;
 
-        let train_data = if self.metric == MetricType::Cosine {
-            let mut normalized = data[..n * d].to_vec();
-            for i in 0..n {
-                fvec_normalize(&mut normalized[i * d..(i + 1) * d]);
-            }
-            normalized
-        } else {
-            data[..n * d].to_vec()
-        };
+        let train_data = self.prepare_vectors(data, n);
 
         // When OPQ is enabled, jointly train rotation + PQ, then project data.
         // IVF centroids must be trained on projected (rotated) data since
@@ -243,7 +235,7 @@ impl IVFPQIndex {
             opq.train_with_config(&train_data, n, &mut self.pq, pq_config);
             let mut projected = vec![0.0f32; n * d];
             opq.apply_batch(&train_data, &mut projected, n);
-            projected
+            Cow::Owned(projected)
         } else {
             train_data
         };
@@ -263,13 +255,13 @@ impl IVFPQIndex {
                 self.nlist,
                 d,
             );
-            compute_residuals(
+            Cow::Owned(compute_residuals(
                 &effective_data,
                 n,
                 d,
                 &self.quantizer_centroids,
                 &assignments,
-            )
+            ))
         } else {
             effective_data
         };
@@ -591,19 +583,23 @@ impl IVFPQIndex {
         }
     }
 
-    fn preprocess_queries<'a>(&self, queries: &'a [f32], nq: usize) -> Cow<'a, [f32]> {
+    fn prepare_vectors<'a>(&self, data: &'a [f32], n: usize) -> Cow<'a, [f32]> {
         let d = self.d;
-        let processed = match self.metric {
+        match self.metric {
             MetricType::Cosine => {
-                let mut normalized = queries[..nq * d].to_vec();
+                let mut normalized = data[..n * d].to_vec();
                 for vector in normalized.chunks_exact_mut(d) {
                     fvec_normalize(vector);
                 }
                 Cow::Owned(normalized)
             }
-            MetricType::L2 | MetricType::InnerProduct => Cow::Borrowed(&queries[..nq * d]),
-        };
+            MetricType::L2 | MetricType::InnerProduct => Cow::Borrowed(&data[..n * d]),
+        }
+    }
 
+    fn preprocess_queries<'a>(&self, queries: &'a [f32], nq: usize) -> Cow<'a, [f32]> {
+        let d = self.d;
+        let processed = self.prepare_vectors(queries, nq);
         if let Some(ref opq) = self.opq {
             let mut rotated = vec![0.0f32; nq * d];
             opq.apply_batch(&processed, &mut rotated, nq);
@@ -4745,6 +4741,23 @@ mod tests {
         for i in 1..k {
             assert!(dists[i] >= dists[i - 1]);
         }
+    }
+
+    #[test]
+    fn training_input_borrows_only_the_requested_rows_before_opq() {
+        let data = [3.0, 4.0, 0.0, 0.0, 9.0, 9.0];
+        for metric in [MetricType::L2, MetricType::InnerProduct] {
+            let index = IVFPQIndex::new(2, 1, 1, metric, false);
+            let Cow::Borrowed(rows) = index.prepare_vectors(&data, 2) else {
+                panic!("unexpected training copy for {metric:?}");
+            };
+            assert!(std::ptr::eq(rows, &data[..4]));
+        }
+        let cosine = IVFPQIndex::new(2, 1, 1, MetricType::Cosine, true);
+        let rows = cosine.prepare_vectors(&data, 2);
+        assert!(matches!(rows, Cow::Owned(_)));
+        assert_eq!(&*rows, &[0.6, 0.8, 0.0, 0.0]);
+        assert_eq!(data, [3.0, 4.0, 0.0, 0.0, 9.0, 9.0]);
     }
 
     #[test]
