@@ -37,11 +37,21 @@ use roaring::RoaringTreemap;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io;
+use std::ops::Range;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 pub trait RowIdFilter: Sync {
     fn contains(&self, id: i64) -> bool;
+
+    /// Optional coarse bounds for sorted reader lists. When nonempty, these
+    /// ordered, disjoint half-open ranges must cover every allowed ID.
+    /// Gaps *within* a range are fine: contains still decides eligibility.
+    /// An empty slice means no bounds. Implementations must not rely on the
+    /// reader consulting the ranges or calling contains for excluded rows.
+    fn row_id_ranges(&self) -> &[Range<i64>] {
+        &[]
+    }
 }
 
 impl RowIdFilter for HashSet<i64> {
@@ -860,7 +870,11 @@ fn invalid_merge_input(message: impl Into<String>) -> io::Error {
 
 enum MatchingRows {
     Sparse(Vec<usize>),
-    Bitmap { words: Vec<u64>, len: usize },
+    Bitmap {
+        words: Vec<u64>,
+        len: usize,
+        spans: Vec<Range<usize>>,
+    },
 }
 
 impl MatchingRows {
@@ -983,10 +997,72 @@ fn matching_rows(ids: &[i64], filter: Option<&dyn RowIdFilter>) -> Option<Matchi
             Some(words) => MatchingRows::Bitmap {
                 words,
                 len: matching_count,
+                spans: Vec::new(),
             },
             None => MatchingRows::Sparse(positions),
         }
     })
+}
+
+// Only persisted lists have the signed, non-decreasing ID invariant.
+// Keep in-memory indexes on matching_rows even when a filter supplies bounds.
+fn matching_sorted_rows(ids: &[i64], filter: Option<&dyn RowIdFilter>) -> Option<MatchingRows> {
+    let filter = filter?;
+    let ranges = filter.row_id_ranges();
+    // Limit partition searches and column restarts for fragmented filters.
+    if ranges.is_empty()
+        || ranges.len() > 32
+        || ranges.windows(2).any(|w| w[0].end > w[1].start)
+        || ranges.iter().any(|range| range.start > range.end)
+    {
+        return matching_rows(ids, Some(filter));
+    }
+    let mut spans: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        let start = ids.partition_point(|&id| id < range.start);
+        let end = start + ids[start..].partition_point(|&id| id < range.end);
+        if start == end {
+            continue;
+        }
+        // Reading a short gap sequentially costs less than restarting every
+        // column. Membership is checked even in the merged part.
+        if let Some(last) = spans.last_mut() {
+            if start - last.end < 64 {
+                last.end = end;
+                continue;
+            }
+        }
+        spans.push(start..end);
+    }
+    if spans.is_empty() {
+        return Some(MatchingRows::Sparse(Vec::new()));
+    }
+    let covered: usize = spans.iter().map(Range::len).sum();
+    if covered >= ids.len() - ids.len() / 8 {
+        return matching_rows(ids, Some(filter));
+    }
+    // Tiny isolated spans are cheaper to gather than to restart a full
+    // column scan for each run.
+    if covered <= spans.len() * 32 && covered <= ids.len() / TRANSPOSED_SPARSE_SCAN_DIVISOR {
+        return Some(MatchingRows::Sparse(
+            spans
+                .into_iter()
+                .flatten()
+                .filter(|&row| filter.contains(ids[row]))
+                .collect(),
+        ));
+    }
+    let mut words = vec![0u64; ids.len().div_ceil(64)];
+    let mut len = 0;
+    for span in &spans {
+        for row in span.clone() {
+            if filter.contains(ids[row]) {
+                words[row / 64] |= 1 << (row % 64);
+                len += 1;
+            }
+        }
+    }
+    Some(MatchingRows::Bitmap { words, len, spans })
 }
 
 // Sparse row-major scans give up four-code ILP, while sparse transposed scans
@@ -1375,8 +1451,17 @@ fn scan_codes_transposed_with_scratch(
     dists: &mut Vec<f32>,
 ) {
     debug_assert!(m > 0);
-    if let Some(rows) =
-        matching_rows.filter(|rows| should_scan_sparse(count, rows, TRANSPOSED_SPARSE_SCAN_DIVISOR))
+    let spans = match matching_rows {
+        Some(MatchingRows::Bitmap { spans, .. }) => spans.as_slice(),
+        _ => &[],
+    };
+    let covered = if spans.is_empty() {
+        count
+    } else {
+        spans.iter().map(Range::len).sum()
+    };
+    if let Some(rows) = matching_rows
+        .filter(|rows| should_scan_sparse(covered, rows, TRANSPOSED_SPARSE_SCAN_DIVISOR))
     {
         for row in rows.positions() {
             let mut distance = dis0;
@@ -1389,18 +1474,26 @@ fn scan_codes_transposed_with_scratch(
     }
 
     dists.resize(count, 0.0);
-    transposed_column_init(
-        &mut dists[..count],
-        &codes[..count],
-        &sim_table[..ksub],
-        dis0,
-    );
-    for sub in 1..m {
-        transposed_column_add(
-            &mut dists[..count],
-            &codes[sub * count..(sub + 1) * count],
-            &sim_table[sub * ksub..(sub + 1) * ksub],
-        );
+    // Keep the original column stride. Each row sees exactly the same
+    // additions, and heap insertion below still follows list order.
+    let mut scan = |span: Range<usize>| {
+        let out = &mut dists[span.clone()];
+        transposed_column_init(out, &codes[span.clone()], &sim_table[..ksub], dis0);
+        for sub in 1..m {
+            let base = sub * count;
+            transposed_column_add(
+                out,
+                &codes[base + span.start..base + span.end],
+                &sim_table[sub * ksub..(sub + 1) * ksub],
+            );
+        }
+    };
+    if spans.is_empty() {
+        scan(0..count);
+    } else {
+        for span in spans {
+            scan(span.clone());
+        }
     }
 
     if let Some(rows) = matching_rows {
@@ -1659,7 +1752,7 @@ pub fn search_with_reader_filter<R: SeekRead>(
             let transposed_codes = reader.transposed_codes;
             let mut scratch = ReaderScanScratch::default();
             reader.for_each_streamed_list_chunk(first_list, |pq, ids, codes| {
-                let positions = matching_rows(ids, filter);
+                let positions = matching_sorted_rows(ids, filter);
                 if positions.as_ref().is_some_and(MatchingRows::is_empty) {
                     return;
                 }
@@ -1731,7 +1824,7 @@ pub fn search_with_reader_filter<R: SeekRead>(
             .par_iter()
             .map_init(ReaderScanScratch::default, |scratch, (entry, dis0)| {
                 let mut local_heap = TopKHeap::new(k);
-                let positions = matching_rows(&entry.ids, filter);
+                let positions = matching_sorted_rows(&entry.ids, filter);
                 scan_reader_list(
                     entry,
                     *dis0,
@@ -6544,5 +6637,30 @@ mod tests {
                 "k={k}"
             );
         }
+    }
+
+    #[test]
+    fn sorted_bounds_include_duplicate_endpoints_and_skip_distant_gaps() {
+        struct Filter;
+        impl RowIdFilter for Filter {
+            fn contains(&self, id: i64) -> bool {
+                assert!((-99..-60).contains(&id) || (50..70).contains(&id));
+                id % 3 != 0
+            }
+            fn row_id_ranges(&self) -> &[Range<i64>] {
+                &[-99..-60, 50..70]
+            }
+        }
+        let ids: Vec<_> = (-100..100).flat_map(|i| [i, i]).collect();
+        let rows = matching_sorted_rows(&ids, Some(&Filter)).unwrap();
+        let expected: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter(|(_, id)| {
+                Filter.row_id_ranges().iter().any(|r| r.contains(id)) && **id % 3 != 0
+            })
+            .map(|(pos, _)| pos)
+            .collect();
+        assert_eq!(rows.positions().collect::<Vec<_>>(), expected);
     }
 }

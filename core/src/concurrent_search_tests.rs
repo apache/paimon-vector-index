@@ -466,3 +466,84 @@ fn mutable_reader_keeps_owned_quantizer_and_list_apis() {
     let ids: Vec<i64> = list.ids;
     assert_eq!(ids.len(), reader.list_counts[0] as usize);
 }
+
+#[test]
+fn borrowed_pq_ranges_match_serialized_top_k_including_ties() {
+    use crate::ivfpq::{IVFPQIndex, RowIdFilter};
+    use std::ops::Range;
+    struct Filter<'a>(&'a roaring::RoaringBitmap, &'a [Range<i64>]);
+    impl RowIdFilter for Filter<'_> {
+        fn contains(&self, id: i64) -> bool {
+            u32::try_from(id).is_ok_and(|id| self.0.contains(id))
+        }
+        fn row_id_ranges(&self) -> &[Range<i64>] {
+            self.1
+        }
+    }
+    for bits in [4, 8] {
+        let mut index =
+            IVFPQIndex::with_nbits(16, 4, 8, bits, crate::distance::MetricType::L2, false);
+        index.set_quantizer_centroids(vec![0.125; 64]);
+        index.pq.set_centroids(
+            (0..16 * (1 << bits))
+                .map(|i| (i % 31) as f32 * 0.037)
+                .collect(),
+        );
+        for list in 0..4 {
+            index.ids[list] = (list..8192).step_by(4).rev().map(|id| id as i64).collect();
+            index.codes[list] = (0..2048 * bits).map(|i| ((i % 53) * 3) as u8).collect();
+        }
+        let mut bytes = Vec::new();
+        crate::io::write_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        let mut reader = VectorIndexReader::open(Input {
+            bytes: Arc::new(bytes),
+            reads: Default::default(),
+        })
+        .unwrap();
+        reader.optimize_for_search().unwrap();
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        let query = [0.41; 16];
+        for (ranges, step) in [
+            (vec![], 1),
+            (vec![3..3, 800..800], 1),
+            (vec![0..64, 64..511, 7000..8192], 1),
+            (vec![12..16, 340..371, 1120..1121], 1),
+            (vec![100..701, 1600..3500, 5001..6100], 19),
+            ((0..64).map(|i| i * 128..i * 128 + 77).collect(), 2),
+            (vec![5..800, 10..500, 0..4], 1),
+        ] {
+            let allowed: roaring::RoaringBitmap = (0..8192u32)
+                .filter(|&i| {
+                    (ranges.is_empty() || ranges.iter().any(|r| r.contains(&i64::from(i))))
+                        && i % 7 != 0
+                        && i % step == 0
+                })
+                .collect();
+            let mut serialized = Vec::new();
+            roaring::RoaringTreemap::from_bitmaps([(0, allowed.clone())])
+                .serialize_into(&mut serialized)
+                .unwrap();
+            for params in [
+                VectorSearchParams::new(70, 4),
+                VectorSearchParams::automatic(70),
+            ] {
+                let expected = searcher.search(&query, params, Some(&serialized)).unwrap();
+                let actual = searcher
+                    .search_ivf_pq_with_filter(
+                        &query,
+                        params,
+                        &Filter(&allowed, &ranges),
+                        allowed.len() as usize,
+                    )
+                    .unwrap();
+                assert_eq!(actual.0, expected.0);
+                assert_eq!(actual.1.len(), expected.1.len());
+                assert!(actual
+                    .1
+                    .iter()
+                    .zip(&expected.1)
+                    .all(|(a, b)| a.to_bits() == b.to_bits()));
+            }
+        }
+    }
+}
