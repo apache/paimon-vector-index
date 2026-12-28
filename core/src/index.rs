@@ -37,7 +37,7 @@ use crate::ivfflat_io::{
 use crate::ivfpq::{
     search_batch_reader_roaring_filter_with_reuse_mode_and_budget_range,
     search_batch_reader_with_reuse_mode_and_budget_range, search_with_reader,
-    search_with_reader_roaring_filter, IVFPQIndex,
+    search_with_reader_filter, search_with_reader_roaring_filter, IVFPQIndex, RowIdFilter,
 };
 pub use crate::ivfpq::{IvfPqBatchTableReuseMode, DEFAULT_IVFPQ_BATCH_TABLE_REUSE_MAX_BYTES};
 use crate::ivfrq::IVFRQIndex;
@@ -2324,6 +2324,29 @@ impl<R: SeekRead> VectorIndexReader<R> {
         Ok(output.complete(result)?.into_summary())
     }
 
+    /// IVF-PQ top-k with a borrowed predicate. Supply the exact number of
+    /// allowed IDs for automatic probe selection. Explicit widths ignore it.
+    /// See [RowIdFilter::row_id_ranges] for optional sorted-list bounds.
+    pub fn search_ivf_pq_with_filter(
+        &mut self,
+        query: &[f32],
+        params: VectorSearchParams,
+        filter: &dyn RowIdFilter,
+        cardinality: usize,
+    ) -> io::Result<(Vec<i64>, Vec<f32>)> {
+        self.observed_search(1, |reader| {
+            validate_query(query, reader.dimension())?;
+            params.validate()?;
+            let Self::IvfPq(pq) = reader else {
+                return Err(invalid_input("borrowed row filters require IVF-PQ"));
+            };
+            let matching_count = (params.search_width == SearchWidth::Auto).then_some(cardinality);
+            filtered_pq_search(pq, params, matching_count, |reader, nprobe| {
+                search_with_reader_filter(reader, query, params.top_k, nprobe, Some(filter))
+            })
+        })
+    }
+
     pub fn search_with_roaring_filter(
         &mut self,
         query: &[f32],
@@ -2394,27 +2417,15 @@ impl<R: SeekRead> VectorIndexReader<R> {
                 )
             }
             Self::IvfPq(reader) => {
-                let total_vectors = usize::try_from(reader.total_vectors)
-                    .map_err(|_| invalid_input("negative IVF vector count"))?;
-                let nprobe =
-                    params.resolve_ivf_nprobe(reader.nlist, total_vectors, matching_count)?;
-                progressive_ivf_search(
-                    params,
-                    reader.nlist,
-                    nprobe,
-                    1,
-                    params.top_k,
-                    matching_count.unwrap_or(total_vectors),
-                    |nprobe| {
-                        search_with_reader_roaring_filter(
-                            reader,
-                            query,
-                            params.top_k,
-                            nprobe,
-                            roaring_filter_bytes,
-                        )
-                    },
-                )
+                filtered_pq_search(reader, params, matching_count, |reader, nprobe| {
+                    search_with_reader_roaring_filter(
+                        reader,
+                        query,
+                        params.top_k,
+                        nprobe,
+                        roaring_filter_bytes,
+                    )
+                })
             }
             Self::IvfRq(reader) => {
                 let total_vectors = usize::try_from(reader.total_vectors)
@@ -2808,6 +2819,26 @@ fn decode_roaring_filter_cardinality(bytes: &[u8]) -> io::Result<usize> {
         .map_err(|_| invalid_input("RoaringTreemap filter cardinality exceeds usize"))
 }
 
+fn filtered_pq_search<R: SeekRead>(
+    reader: &mut IVFPQIndexReader<R>,
+    params: VectorSearchParams,
+    matching_count: Option<usize>,
+    mut search: impl FnMut(&mut IVFPQIndexReader<R>, usize) -> io::Result<(Vec<i64>, Vec<f32>)>,
+) -> io::Result<(Vec<i64>, Vec<f32>)> {
+    let total_vectors = usize::try_from(reader.total_vectors)
+        .map_err(|_| invalid_input("negative IVF vector count"))?;
+    let nprobe = params.resolve_ivf_nprobe(reader.nlist, total_vectors, matching_count)?;
+    progressive_ivf_search(
+        params,
+        reader.nlist,
+        nprobe,
+        1,
+        params.top_k,
+        matching_count.unwrap_or(total_vectors),
+        |nprobe| search(reader, nprobe),
+    )
+}
+
 fn progressive_ivf_search(
     params: VectorSearchParams,
     nlist: usize,
@@ -3148,18 +3179,33 @@ impl<R: SeekRead> VectorIndexConcurrentSearcher<R> {
         self.template.dimension()
     }
 
+    /// Concurrent version of [VectorIndexReader::search_ivf_pq_with_filter].
+    pub fn search_ivf_pq_with_filter(
+        &self,
+        query: &[f32],
+        params: VectorSearchParams,
+        filter: &dyn RowIdFilter,
+        cardinality: usize,
+    ) -> io::Result<(Vec<i64>, Vec<f32>)> {
+        self.query_reader()?
+            .search_ivf_pq_with_filter(query, params, filter, cardinality)
+    }
+
+    fn query_reader(&self) -> io::Result<VectorIndexReader<R>> {
+        // An adapter may run another search while cloning or reading. The
+        // template is immutable, so neither callback needs a template lock.
+        self.template
+            .fork_for_search()?
+            .ok_or_else(|| io::Error::other("shared input no longer cloneable"))
+    }
+
     pub fn search(
         &self,
         query: &[f32],
         params: VectorSearchParams,
         filter: Option<&[u8]>,
     ) -> io::Result<(Vec<i64>, Vec<f32>)> {
-        // An adapter may run another search while cloning or reading. The
-        // template is immutable, so neither callback needs a template lock.
-        let mut reader = self
-            .template
-            .fork_for_search()?
-            .ok_or_else(|| io::Error::other("shared input no longer cloneable"))?;
+        let mut reader = self.query_reader()?;
         match filter {
             Some(bytes) => reader.search_with_roaring_filter(query, params, bytes),
             None => reader.search(query, params),
