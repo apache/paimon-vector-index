@@ -23,6 +23,7 @@ use crate::index_io_util::{
     validate_reserved_zero,
 };
 use crate::ivfpq::IVFPQIndex;
+use crate::memory::SharedBuffer;
 use crate::opq::OPQMatrix;
 use crate::pq::ProductQuantizer;
 use rayon::prelude::*;
@@ -557,6 +558,7 @@ pub struct IVFPQIndexReader<R: SeekRead> {
     pub by_residual: bool,
     pub total_vectors: i64,
     metadata: std::sync::Arc<IVFPQMetadata>,
+    prepared_ids: Option<SharedBuffer<i64>>,
     prepared_table: Option<crate::memory::SharedBuffer<f32>>,
     pub transposed_codes: bool,
     /// Whether heavy data (centroids, codebooks, offset table) has been loaded
@@ -596,6 +598,8 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
     /// `let m = reader.metadata_mut(); let pair = (&mut m.list_offsets, &mut m.list_counts);`
     /// The first mutation while searchers share this metadata clones it.
     pub fn metadata_mut(&mut self) -> &mut IVFPQMetadata {
+        // List boundaries or offsets may change. Existing forks keep their snapshot.
+        self.prepared_ids = None;
         if std::sync::Arc::strong_count(&self.metadata) > 1 {
             self.reader.inner.preload.detach_unloaded();
         }
@@ -618,6 +622,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             total_vectors: self.total_vectors,
             metadata: self.metadata.clone(),
             transposed_codes: self.transposed_codes,
+            prepared_ids: self.prepared_ids.clone(),
             prepared_table: self.prepared_table.clone(),
             loaded: self.loaded,
             has_opq: self.has_opq,
@@ -631,7 +636,10 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
     pub fn open(mut reader: R) -> io::Result<Self> {
         let mut header = [0u8; HEADER_SIZE];
         reader.pread(&mut [ReadRequest::new(0, &mut header)])?;
-        Self::open_with_header(reader, header)
+        let mut index = Self::open_with_header(reader, header)?;
+        index.reader.inner.preload.budget =
+            crate::index::VectorIndexReaderOptions::default().memory_budget_bytes;
+        Ok(index)
     }
 
     pub(crate) fn open_with_header(reader: R, header: [u8; HEADER_SIZE]) -> io::Result<Self> {
@@ -744,6 +752,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                 list_id_bytes_lens: Vec::new(),
                 precomputed_table: Vec::new(),
             }),
+            prepared_ids: None,
             prepared_table: None,
             transposed_codes,
             loaded: false,
@@ -764,6 +773,18 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         if self.reader.inner.preload.is_loaded() {
             return Ok(true);
         }
+        let metadata = self.resident_bytes()?.saturating_add(
+            self.prepared_ids
+                .as_ref()
+                .map_or(0, SharedBuffer::retained_bytes),
+        );
+        let span =
+            crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
+        let input = &mut self.reader.inner;
+        input.preload_lists(span, metadata, |_| {})
+    }
+
+    fn resident_bytes(&self) -> io::Result<usize> {
         // Reserve space for an optional table even if optimize_for_search
         // is called later. Loading the lists must not change scoring mode.
         let table_bytes = if self.metric == MetricType::L2 && self.by_residual {
@@ -774,15 +795,116 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         } else {
             0
         };
-        let metadata = pq_metadata_bytes(self.d, self.nlist, self.m, self.ksub, self.has_opq)?
-            .saturating_add(size_of::<Self>())
-            .saturating_add(size_of::<IVFPQMetadata>() + 2 * size_of::<usize>())
-            .saturating_add(crate::search_stats::SearchObservation::backing_bytes())
-            .saturating_add(table_bytes);
-        let span =
-            crate::preload::ListSpan::new(&self.list_offsets, |id| self.list_payload_len(id))?;
-        let input = &mut self.reader.inner;
-        input.preload_lists(span, metadata, |_| {})
+        Ok(
+            pq_metadata_bytes(self.d, self.nlist, self.m, self.ksub, self.has_opq)?
+                .saturating_add(size_of::<Self>())
+                .saturating_add(size_of::<IVFPQMetadata>() + 2 * size_of::<usize>())
+                .saturating_add(crate::search_stats::SearchObservation::backing_bytes())
+                .saturating_add(table_bytes)
+                .saturating_add(if table_bytes > 0 {
+                    SharedBuffer::<f32>::backing_overhead(self.reader.inner.allocator.is_some())
+                } else {
+                    0
+                }),
+        )
+    }
+
+    /// Decode the sorted row IDs once for repeated searches. Call before
+    /// creating concurrent searchers. Earlier handles keep their original mode.
+    /// Costs eight bytes per row and per list plus shared buffer overhead.
+    /// Returns false on budget or allocation refusal. Invalid data and read
+    /// failures are errors. Neither outcome publishes partial results.
+    pub fn predecode_row_ids(&mut self) -> io::Result<bool> {
+        self.ensure_loaded()?;
+        if self.prepared_ids.is_some() {
+            return Ok(true);
+        }
+        let preload = &self.reader.inner.preload;
+        // A successful preload has already deducted the resident metadata.
+        let available = if preload.is_loaded() {
+            preload.budget
+        } else {
+            preload.budget.saturating_sub(self.resident_bytes()?)
+        };
+        let allocator = self.reader.inner.allocator.clone();
+        let invalid = || io::Error::new(io::ErrorKind::InvalidData, "invalid IVF-PQ ID directory");
+        let len = usize::try_from(self.total_vectors)
+            .ok()
+            .and_then(|n| n.checked_add(self.nlist))
+            .ok_or_else(invalid)?;
+        let overhead = SharedBuffer::<i64>::backing_overhead(allocator.is_some());
+        if len > available.saturating_sub(overhead) / size_of::<i64>() {
+            return Ok(false);
+        }
+        // Reject impossible counts before reserving the full decoded array.
+        for (&count, &bytes) in self.list_counts.iter().zip(&self.list_id_bytes_lens) {
+            if bytes < count || (count == 0 && bytes != 0) {
+                return Err(invalid());
+            }
+            if (bytes as u64 + 12 + count as u64 * 8)
+                > crate::index_io_util::MAX_IVF_BATCH_READ_BYTES as u64
+            {
+                return Ok(false);
+            }
+        }
+        // One allocation holds list starts followed by all IDs. Decode one
+        // bounded prefix at a time, using the resident image when available.
+        let mut fill = |data: &mut [i64]| -> io::Result<()> {
+            let mut start = self.nlist;
+            for list in 0..self.nlist {
+                data[list] = start as i64;
+                let count = self.list_counts[list] as usize;
+                if count == 0 {
+                    continue;
+                }
+                let end = start.checked_add(count).ok_or_else(invalid)?;
+                let dest = data.get_mut(start..end).ok_or_else(invalid)?;
+                let offset = checked_list_offset(self.list_offsets[list], list)?;
+                let bytes = self.list_id_bytes_lens[list] as usize;
+                dest.copy_from_slice(&read_delta_varint_ids_at(
+                    &mut self.reader,
+                    offset,
+                    count,
+                    bytes,
+                    "IVFPQ",
+                )?);
+                start = end;
+            }
+            if start != data.len() {
+                return Err(invalid());
+            }
+            Ok(())
+        };
+        let ids = if allocator.is_some() {
+            let mut admitted = false;
+            let result = SharedBuffer::try_init_with(len, 0, &allocator, |data| {
+                admitted = true;
+                fill(data)
+            });
+            if !admitted {
+                return Ok(false);
+            }
+            result?
+        } else {
+            let mut data = Vec::new();
+            if data.try_reserve_exact(len).is_err()
+                || data.capacity() > (available - overhead) / size_of::<i64>()
+            {
+                return Ok(false);
+            }
+            data.resize(len, 0);
+            fill(&mut data)?;
+            data.into()
+        };
+        self.prepared_ids = Some(ids);
+        Ok(true)
+    }
+
+    fn prepared_list(&self, list: usize, count: usize) -> Option<ListIds> {
+        self.prepared_ids.as_ref().map(|data| {
+            let start = data[list] as usize;
+            ListIds::Shared(data.clone(), start..start + count)
+        })
     }
 
     /// Load centroids, codebooks, and offset table. Called automatically on first search.
@@ -952,7 +1074,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
             } else {
                 let mut table = vec![0.0; len];
                 fill(&mut table)?;
-                self.precomputed_table = table;
+                std::sync::Arc::make_mut(&mut self.metadata).precomputed_table = table;
             }
         }
         Ok(())
@@ -964,7 +1086,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         let mut lists = self.read_inverted_list_payloads(&[list_id])?;
         let list = lists.pop().expect("one requested list has one result");
         let codes = list.codes().to_vec();
-        Ok((list.ids, codes))
+        Ok((list.ids.into_vec(), codes))
     }
 
     /// Read multiple inverted lists. Lists whose payload length is known from
@@ -1023,6 +1145,17 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                         "inverted list payload size overflow",
                     )
                 })?;
+            let (offset, payload_len, code_start) = if self.prepared_ids.is_some() {
+                let code_offset =
+                    offset
+                        .checked_add(12 + id_bytes_len as u64)
+                        .ok_or_else(|| {
+                            io::Error::new(io::ErrorKind::InvalidData, "IVFPQ code offset overflow")
+                        })?;
+                (code_offset, code_bytes, 0)
+            } else {
+                (offset, payload_len, 12 + id_bytes_len as usize)
+            };
             metas.push(BatchedListRead {
                 input_idx,
                 list_id,
@@ -1030,10 +1163,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                 offset,
                 id_bytes_len,
             });
-            payloads.push(AlignedCodePayload::new(
-                payload_len,
-                12 + id_bytes_len as usize,
-            )?);
+            payloads.push(AlignedCodePayload::new(payload_len, code_start)?);
         }
 
         if !metas.is_empty() {
@@ -1051,6 +1181,7 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
                     payload,
                     meta.count,
                     meta.id_bytes_len,
+                    self.prepared_list(meta.list_id, meta.count),
                 )?);
             }
         }
@@ -1122,8 +1253,16 @@ impl<R: SeekRead> IVFPQIndexReader<R> {
         let count = self.list_counts[list_id] as usize;
         let list_offset = checked_list_offset(self.list_offsets[list_id], list_id)?;
         let id_bytes_len = self.list_id_bytes_lens[list_id] as usize;
-        let ids =
-            read_delta_varint_ids_at(&mut self.reader, list_offset, count, id_bytes_len, "IVFPQ")?;
+        let ids = match self.prepared_list(list_id, count) {
+            Some(ids) => ids,
+            None => ListIds::Owned(read_delta_varint_ids_at(
+                &mut self.reader,
+                list_offset,
+                count,
+                id_bytes_len,
+                "IVFPQ",
+            )?),
+        };
         let code_size = self.pq.code_size();
         let code_offset = list_offset
             .checked_add((12usize + id_bytes_len) as u64)
@@ -1305,9 +1444,35 @@ impl AlignedCodePayload {
     }
 }
 
+pub(crate) enum ListIds {
+    Owned(Vec<i64>),
+    Shared(SharedBuffer<i64>, std::ops::Range<usize>),
+}
+
+impl std::ops::Deref for ListIds {
+    type Target = [i64];
+
+    fn deref(&self) -> &[i64] {
+        match self {
+            Self::Owned(ids) => ids,
+            Self::Shared(data, range) => &data[range.clone()],
+        }
+    }
+}
+
+impl ListIds {
+    // Only the public list retrieval API requires an owned Vec.
+    fn into_vec(self) -> Vec<i64> {
+        match self {
+            Self::Owned(ids) => ids,
+            Self::Shared(..) => self.to_vec(),
+        }
+    }
+}
+
 pub(crate) struct InvertedListPayload {
     pub(crate) list_id: usize,
-    pub(crate) ids: Vec<i64>,
+    pub(crate) ids: ListIds,
     payload: AlignedCodePayload,
 }
 
@@ -1315,7 +1480,7 @@ impl InvertedListPayload {
     fn empty(list_id: usize) -> Self {
         Self {
             list_id,
-            ids: Vec::new(),
+            ids: ListIds::Owned(Vec::new()),
             payload: AlignedCodePayload::empty(),
         }
     }
@@ -1328,7 +1493,7 @@ impl InvertedListPayload {
         let codes = self.codes().to_vec();
         InvertedListData {
             list_id: self.list_id,
-            ids: self.ids,
+            ids: self.ids.into_vec(),
             codes,
         }
     }
@@ -1348,7 +1513,15 @@ fn decode_delta_list_payload(
     payload: AlignedCodePayload,
     count: usize,
     id_bytes_len_from_table: i32,
+    prepared: Option<ListIds>,
 ) -> io::Result<InvertedListPayload> {
+    if let Some(ids) = prepared {
+        return Ok(InvertedListPayload {
+            list_id,
+            ids,
+            payload,
+        });
+    }
     let id_bytes_len = id_bytes_len_from_table as usize;
     let header_len = 12usize.checked_add(id_bytes_len).ok_or_else(|| {
         io::Error::new(
@@ -1378,7 +1551,7 @@ fn decode_delta_list_payload(
     let ids = decode_delta_varint_ids(base_id, id_bytes, count)?;
     Ok(InvertedListPayload {
         list_id,
-        ids,
+        ids: ListIds::Owned(ids),
         payload,
     })
 }
@@ -2227,5 +2400,60 @@ mod tests {
         let mut cursor = Cursor::new(&buf);
         let result = IVFPQIndexReader::open(&mut cursor);
         assert!(result.is_err(), "d != m*dsub should return error");
+    }
+
+    #[test]
+    fn prepared_ids_share_storage_and_budget_with_list_reads() {
+        let mut index = IVFPQIndex::new(8, 2, 2, MetricType::L2, false);
+        index.set_quantizer_centroids(vec![0.; 16]);
+        index.pq.set_centroids(vec![1.; 8 * 256]);
+        index.ids[1] = (0..1024).map(|i| i * 1000).collect();
+        index.codes[1] = vec![42; 2048];
+        let mut bytes = Vec::new();
+        write_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+        let open = || IVFPQIndexReader::open(Cursor::new(bytes.clone())).unwrap();
+        let mut reader = open();
+        let expected = reader.read_inverted_list(1).unwrap();
+        reader.reader.inner.preload.budget = 0;
+        assert!(!reader.predecode_row_ids().unwrap());
+        assert_eq!(reader.read_inverted_list(1).unwrap(), expected);
+        for first in [true, false] {
+            let mut r = open();
+            // Either allocation fits separately but not both.
+            r.reader.inner.preload.budget = r.resident_bytes().unwrap() + 9000;
+            if first {
+                assert!(r.predecode_row_ids().unwrap());
+                assert!(!r.preload_lists().unwrap());
+            } else {
+                assert!(r.preload_lists().unwrap());
+                assert!(!r.predecode_row_ids().unwrap());
+            }
+            assert_eq!(r.read_inverted_list(1).unwrap(), expected);
+        }
+        let mut r = open();
+        assert!(r.predecode_row_ids().unwrap());
+        r.optimize_for_search().unwrap();
+        r.begin_read_metrics();
+        let lists = r.read_inverted_list_payloads(&[1, 0, 1]).unwrap();
+        assert_eq!(r.end_read_metrics().requested_bytes, 4096);
+        assert_eq!(lists[0].ids.as_ptr(), lists[2].ids.as_ptr());
+        assert!(lists[1].ids.is_empty());
+        r.for_each_streamed_list_chunk(1, |_, ids, codes| {
+            assert_eq!(ids.as_ptr(), lists[0].ids.as_ptr());
+            assert_eq!(codes, expected.1);
+        })
+        .unwrap();
+        r.metadata_mut();
+        assert!(r.prepared_ids.is_none());
+        let pos = reader.list_offsets[1] as usize;
+        let mut broken = bytes;
+        broken[pos + 8] ^= 1;
+        let mut bad = IVFPQIndexReader::open(Cursor::new(broken)).unwrap();
+        assert!(bad.preload_lists().unwrap());
+        assert_eq!(
+            bad.predecode_row_ids().unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(bad.prepared_ids.is_none());
     }
 }

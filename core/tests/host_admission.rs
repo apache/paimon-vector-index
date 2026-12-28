@@ -71,6 +71,7 @@ static GLOBAL: ObservedAllocator = ObservedAllocator;
 const TABLE_BYTES: usize = 4096 * 256 * 4;
 #[derive(Default)]
 struct HostAllocator {
+    reject_ids: bool,
     reject_table: bool,
     table_requests: AtomicUsize,
     table_pointer: AtomicUsize,
@@ -78,6 +79,9 @@ struct HostAllocator {
 }
 unsafe impl MemoryAllocator for HostAllocator {
     fn allocate(&self, size: usize, alignment: usize) -> Option<NonNull<u8>> {
+        if self.reject_ids && size == (1024 + 2) * 8 {
+            return None;
+        }
         if size == TABLE_BYTES {
             self.table_requests.fetch_add(1, Ordering::SeqCst);
             if self.reject_table {
@@ -135,6 +139,7 @@ impl SeekRead for Input {
 fn retained_reader_allocations() {
     pq_table_is_built_only_in_admitted_host_storage();
     pq_transpose_uses_the_host();
+    pq_ids_follow_the_last_searcher();
     small_list_budgets_include_backing_arcs();
     diskann_evicts_host_pages_after_row_id_lookup();
 }
@@ -231,6 +236,7 @@ fn pq_table_is_built_only_in_admitted_host_storage() {
         .unwrap();
     for reject_table in [true, false] {
         let allocator = Arc::new(HostAllocator {
+            reject_ids: false,
             reject_table,
             table_requests: AtomicUsize::new(0),
             table_pointer: AtomicUsize::new(0),
@@ -279,6 +285,7 @@ fn pq_transpose_uses_the_host() {
     let mut bytes = Vec::new();
     write_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
     let allocator = Arc::new(HostAllocator {
+        reject_ids: false,
         reject_table: false,
         table_requests: AtomicUsize::new(0),
         table_pointer: AtomicUsize::new(0),
@@ -355,5 +362,55 @@ fn small_list_budgets_include_backing_arcs() {
             retained <= budget,
             "retained {retained} bytes, budget {budget}"
         );
+    }
+}
+
+fn pq_ids_follow_the_last_searcher() {
+    let mut index = IVFPQIndex::new(8, 2, 2, MetricType::L2, false);
+    index.set_quantizer_centroids(vec![0.0; 16]);
+    index.pq.set_centroids(vec![1.0; 8 * 256]);
+    index.ids[0] = (0..1024).rev().collect();
+    index.codes[0] = vec![0; 2048];
+    let mut bytes = Vec::new();
+    write_index(&index, &mut PosWriter::new(&mut bytes)).unwrap();
+    let input = Input(Arc::new(bytes));
+    let params = VectorSearchParams::new(20, 2);
+    for reject_ids in [false, true] {
+        let host = Arc::new(HostAllocator {
+            reject_ids,
+            ..Default::default()
+        });
+        let mut reader = VectorIndexReader::open(input.clone()).unwrap();
+        reader.set_memory_allocator(host.clone()).unwrap();
+        reader.optimize_for_search().unwrap();
+        let expected = reader.search(&[1.; 8], params).unwrap();
+        let before = host.live.load(Ordering::SeqCst);
+        let VectorIndexReader::IvfPq(pq) = &mut reader else {
+            unreachable!()
+        };
+        for _ in 0..2 {
+            assert_eq!(pq.predecode_row_ids().unwrap(), !reject_ids);
+            assert_eq!(
+                host.live.load(Ordering::SeqCst),
+                before + if reject_ids { 0 } else { 1026 * 8 }
+            );
+        }
+        let searcher = reader.concurrent_searcher().unwrap().unwrap();
+        drop(reader);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let actual = searcher.search(&[1.; 8], params, None).unwrap();
+                    assert_eq!(actual.0, expected.0);
+                    assert!(actual
+                        .1
+                        .iter()
+                        .zip(&expected.1)
+                        .all(|(a, b)| a.to_bits() == b.to_bits()));
+                });
+            }
+        });
+        drop(searcher);
+        assert_eq!(host.live.load(Ordering::SeqCst), 0);
     }
 }
